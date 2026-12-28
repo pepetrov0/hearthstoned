@@ -1,0 +1,19 @@
+[package]
+name = "hearthstoned"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dns-lookup = "4.0.2"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+if-addrs = "0.16.0"
+image = { version = "0.25.10", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+toml_edit = "0.25.22"
+ureq = "3.6.1"
+url = "2.5.9"
+
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }

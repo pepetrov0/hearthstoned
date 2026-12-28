@@ -1,0 +1,393 @@
+//! The "add realm" and "edit realm" form and its two text fields.
+
+use std::ops::Range;
+
+use gpui::{
+    Bounds, Context, Div, ElementInputHandler, EntityInputHandler, FontWeight, IntoElement,
+    KeyDownEvent, Pixels, Point, Stateful, Styled, UTF16Selection, Window, canvas, div, prelude::*,
+    px, rgb,
+};
+
+use crate::{CONFIG, ERROR, GLOW, GROUND, LINE, MUTED, Picker, SURFACE, TEXT, store};
+
+const LABELS: [&str; 3] = [
+    "Name",
+    "Address (IP or hostname)",
+    "Client version (optional)",
+];
+
+#[derive(Default)]
+pub struct Form {
+    /// Name, address and client version.
+    values: [String; 3],
+    field: usize,
+    /// The host of the realm being edited; `None` when adding one.
+    editing: Option<String>,
+    /// Text an input method is still composing, shown after the field's value.
+    composing: String,
+    error: String,
+}
+
+impl Form {
+    fn focus(&mut self, field: usize) {
+        self.values[self.field].push_str(&std::mem::take(&mut self.composing));
+        self.field = field;
+    }
+
+    // shortcut: typing, pasting and deleting at the end only. Use a text input component
+    // if users need a cursor or selection.
+    fn type_text(&mut self, text: &str) {
+        self.composing.clear();
+        self.values[self.field].extend(text.chars().filter(|c| !c.is_control()));
+        self.error.clear();
+    }
+}
+
+impl Picker {
+    pub fn open_form(&mut self, cx: &mut Context<Self>) {
+        self.form = Some(Form::default());
+        cx.notify();
+    }
+
+    pub fn open_edit(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(realm) = self.realms.get(index) else {
+            return;
+        };
+        self.form = Some(Form {
+            values: [
+                realm.name.clone(),
+                realm.host.clone(),
+                realm.version.clone().unwrap_or_default(),
+            ],
+            editing: Some(realm.host.clone()),
+            ..Form::default()
+        });
+        cx.notify();
+    }
+
+    fn remove_realm(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else { return };
+        let Some(host) = form.editing.clone() else {
+            return;
+        };
+        match store::remove_realm(&self.dir.join(CONFIG), &host) {
+            Ok(()) => {
+                self.form = None;
+                self.realms.retain(|r| r.host != host);
+                self.selected = self.selected.min(self.realms.len());
+                self.state.seen(&host);
+                self.state.hidden.insert(host);
+                self.save_state();
+            }
+            Err(e) => form.error = e,
+        }
+        cx.notify();
+    }
+
+    fn close_form(&mut self, cx: &mut Context<Self>) {
+        self.form = None;
+        cx.notify();
+    }
+
+    fn save_form(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else { return };
+        form.focus(form.field);
+        let [name, host, version] = &form.values;
+        let old = form.editing.as_deref();
+        match store::save_realm(&self.dir.join(CONFIG), old, name, host, version, false) {
+            Ok(realm) => {
+                let old = form.editing.take();
+                self.form = None;
+                self.load_icon(realm.host.clone(), cx);
+                self.check(vec![realm.host.clone()], cx);
+                self.state.hidden.remove(&realm.host);
+                if old.as_deref() != Some(realm.host.as_str()) {
+                    self.state.seen(&realm.host);
+                }
+                self.save_state();
+                let replaced = old.as_deref().unwrap_or(&realm.host);
+                match self.realms.iter().position(|r| r.host == replaced) {
+                    Some(i) => {
+                        self.realms[i] = realm;
+                        self.selected = i;
+                    }
+                    None => {
+                        self.selected = self.realms.len();
+                        self.realms.push(realm);
+                    }
+                }
+                self.scroll.scroll_to_item(self.selected);
+            }
+            Err(e) => form.error = e,
+        }
+        cx.notify();
+    }
+
+    /// Keys that are not handled here go on to the text input.
+    pub fn form_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else { return };
+        let key = &event.keystroke;
+        match key.key.as_str() {
+            "escape" => self.close_form(cx),
+            "up" => form.focus((form.field + LABELS.len() - 1) % LABELS.len()),
+            "tab" | "down" => form.focus((form.field + 1) % LABELS.len()),
+            "enter" if form.field == 0 => form.focus(1),
+            "enter" => self.save_form(cx),
+            "delete" if key.modifiers.secondary(cx) => self.remove_realm(cx),
+            "backspace" => {
+                form.values[form.field].pop();
+            }
+            "v" if key.modifiers.secondary(cx) => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    form.type_text(text.trim());
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Connects the window's text input (keyboard layouts, input methods) to the form.
+    pub fn text_input(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (view, focus) = (cx.entity(), self.focus.clone());
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                window.handle_input(&focus, ElementInputHandler::new(bounds, view), cx);
+            },
+        )
+        .size_0()
+    }
+
+    pub fn form_view(&self, form: &Form, cx: &mut Context<Self>) -> Stateful<Div> {
+        let field = |i: usize, cx: &mut Context<Self>| {
+            let active = form.field == i;
+            let composing = if active { form.composing.as_str() } else { "" };
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_xs().text_color(rgb(MUTED)).child(LABELS[i]))
+                .child(
+                    div()
+                        .id(i)
+                        .flex()
+                        .items_center()
+                        .h(px(36.))
+                        .px_2()
+                        .overflow_hidden()
+                        .bg(rgb(SURFACE))
+                        .border_1()
+                        .border_color(rgb(if active { GLOW } else { LINE }))
+                        .cursor_text()
+                        .child(format!("{}{composing}", form.values[i]))
+                        .when(active, |d| {
+                            d.child(div().w(px(1.)).h(px(18.)).bg(rgb(GLOW)))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(form) = &mut this.form {
+                                form.focus(i);
+                                cx.notify();
+                            }
+                        })),
+                )
+        };
+        let editing = form.editing.is_some();
+        let (title, save) = if editing {
+            ("Edit realm", "Save")
+        } else {
+            ("Add realm", "Add realm")
+        };
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .px_3()
+                .py_2()
+                .border_1()
+                .border_color(rgb(LINE))
+                .cursor_pointer()
+                .hover(|s| s.border_color(rgb(TEXT)))
+                .child(label)
+        };
+
+        div()
+            .id("form")
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(field(0, cx))
+            .child(field(1, cx))
+            .child(field(2, cx))
+            .when(!form.error.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(ERROR))
+                        .child(form.error.clone()),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        button("save", save)
+                            .bg(rgb(GLOW))
+                            .text_color(rgb(GROUND))
+                            .on_click(cx.listener(|this, _, _, cx| this.save_form(cx))),
+                    )
+                    .child(
+                        button("cancel", "Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| this.close_form(cx))),
+                    )
+                    .when(editing, |d| {
+                        d.child(div().flex_1()).child(
+                            button("remove", "Remove")
+                                .text_color(rgb(ERROR))
+                                .on_click(cx.listener(|this, _, _, cx| this.remove_realm(cx))),
+                        )
+                    }),
+            )
+    }
+}
+
+/// The fields are append-only, so ranges are ignored and the caret is always at the end.
+impl EntityInputHandler for Picker {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let form = self.form.as_ref()?;
+        let end =
+            form.values[form.field].encode_utf16().count() + form.composing.encode_utf16().count();
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        let form = self.form.as_ref().filter(|f| !f.composing.is_empty())?;
+        let start = form.values[form.field].encode_utf16().count();
+        Some(start..start + form.composing.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.form {
+            form.focus(form.field);
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = &mut self.form {
+            form.type_text(text);
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = &mut self.form {
+            form.composing = text.into();
+            cx.notify();
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+
+    fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        self.form.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+
+    #[gpui::test]
+    fn adds_a_realm_by_keyboard(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("hearthstoned-form-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("realms.toml"), "").unwrap();
+
+        let (picker, cx) = cx.add_window_view(|_, cx| Picker::new(dir.clone(), cx));
+        cx.update(|window, cx| window.focus(&picker.read(cx).focus.clone(), cx));
+        cx.run_until_parked();
+
+        // With no realms the "add" row is already selected.
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("Homex");
+        cx.simulate_keystrokes("backspace tab");
+        cx.simulate_input("127.0.0.1:1");
+        cx.simulate_keystrokes("enter");
+
+        picker.read_with(cx, |picker, _| {
+            assert!(picker.form.is_none());
+            assert_eq!(picker.realms[0].name, "Home");
+            assert_eq!(picker.realms[0].host, "127.0.0.1:1");
+        });
+        let saved = std::fs::read_to_string(dir.join("realms.toml")).unwrap();
+        assert_eq!(crate::realm::parse(&saved).unwrap().0.len(), 1);
+
+        // Edit it, then remove it.
+        cx.simulate_keystrokes("e");
+        cx.run_until_parked();
+        cx.simulate_input("2");
+        cx.simulate_keystrokes("enter enter");
+        picker.read_with(cx, |picker, _| assert_eq!(picker.realms[0].name, "Home2"));
+        cx.simulate_keystrokes("e ctrl-delete");
+        picker.read_with(cx, |picker, _| {
+            assert!(picker.realms.is_empty());
+            assert!(picker.state.hidden.contains("127.0.0.1:1"));
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
