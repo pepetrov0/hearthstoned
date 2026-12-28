@@ -14,7 +14,7 @@
 
 </div>
 
-Hearthstoned saves you from editing `realmlist.wtf` by hand. Pick a realm from the list, and it points your game client at that server and closes.
+Hearthstoned saves you from editing `realmlist.wtf` by hand. Pick a realm from the list, and it points your game client at that server.
 
 ## Features
 

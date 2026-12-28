@@ -281,12 +281,14 @@ impl Picker {
             _ => Err("Wow.exe not found. Choose the game folder in Settings.".into()),
         };
         match result {
-            Ok(()) => cx.quit(),
-            Err(e) => {
-                self.message = e;
-                cx.notify();
+            Ok(()) => {
+                self.current = Some(realm.host.clone());
+                self.selected = index;
+                self.message.clear();
             }
+            Err(e) => self.message = e,
         }
+        cx.notify();
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -659,7 +661,7 @@ impl Picker {
         let hint = if self.realms.is_empty() {
             "No realms yet. Add one with the address your server gave you."
         } else {
-            "Choose a realm to set it and close. Then start the game."
+            "Choose a realm to set it, then start the game."
         };
         let rows: Vec<_> = self
             .realms
@@ -844,6 +846,30 @@ fn test_dir(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn picking_updates_the_current_realm(cx: &mut gpui::TestAppContext) {
+        let dir = test_dir("pick");
+        let config = "[[realm]]\nname = \"a\"\nhost = \"a.org\"\n\
+                      [[realm]]\nname = \"b\"\nhost = \"b.org\"\n";
+        std::fs::write(dir.join("realms.toml"), config).unwrap();
+
+        let (picker, cx) = cx.add_window_view(|_, cx| Picker::new(dir.clone(), cx));
+        picker.update(cx, |picker, cx| {
+            picker.state.game = Some(dir.clone());
+            picker.pick(1, cx);
+            assert!(picker.message.contains("Wow.exe not found"));
+            assert_eq!(picker.current, None);
+
+            std::fs::write(dir.join("Wow.exe"), "").unwrap();
+            picker.pick(1, cx);
+            let host = picker.realms[1].host.clone();
+            assert_eq!(realm::read_realmlist(&dir), Some(host.clone()));
+            assert_eq!(picker.current, Some(host));
+            assert_eq!((picker.selected, picker.message.as_str()), (1, ""));
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[gpui::test]
     fn selection_follows_its_realm(cx: &mut gpui::TestAppContext) {
