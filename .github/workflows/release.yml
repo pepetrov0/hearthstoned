@@ -29,12 +29,14 @@ jobs:
       # A tarball keeps the executable bit.
       - if: runner.os == 'Linux'
         run: tar -czf hearthstoned-linux-x86_64.tar.gz -C target/release hearthstoned
+      - if: runner.os == 'Windows'
+        run: Compress-Archive target/release/hearthstoned.exe hearthstoned-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ runner.os }}
           path: |
             hearthstoned-linux-x86_64.tar.gz
-            target/release/hearthstoned.exe
+            hearthstoned-windows-x86_64.zip
           if-no-files-found: error
 
   release:
@@ -47,9 +49,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
-      # Named in full, so that a missing file fails the release. The artifacts keep their folders.
+      # Named in full, so that a missing file fails the release.
       - run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes \
-            hearthstoned-linux-x86_64.tar.gz target/release/hearthstoned.exe
+            hearthstoned-linux-x86_64.tar.gz hearthstoned-windows-x86_64.zip
         env:
           GH_TOKEN: ${{ github.token }}
