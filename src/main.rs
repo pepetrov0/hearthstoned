@@ -7,15 +7,17 @@ mod settings;
 mod store;
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, Bounds, Context, Decorations, Div, FocusHandle, FontWeight,
-    Image, ImageFormat, KeyDownEvent, MouseButton, ScrollHandle, Stateful, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
+    Animation, AnimationExt, App, Bounds, Context, CursorStyle, Decorations, Div, FocusHandle,
+    FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, ResizeEdge, ScrollHandle, Stateful,
+    Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb,
+    size,
 };
 use realm::Realm;
 use store::Scan;
@@ -107,6 +109,7 @@ impl Picker {
         }
         let hosts: Vec<String> = self.realms.iter().map(|r| r.host.clone()).collect();
         self.check(hosts.clone(), cx);
+        self.keep_checking(cx);
         self.start_scan(cx);
         // Last, as slow websites would hold up the others on a computer with few cores.
         for host in hosts {
@@ -145,9 +148,8 @@ impl Picker {
             // In parts, so that realms show up while a large scan still runs.
             for part in targets.chunks(1024) {
                 let (part, flag) = (part.to_vec(), cancel.clone());
-                let found = cx
-                    .background_spawn(async move { realm::scan_lan(part, &flag) })
-                    .await;
+                let scan = async move { realm::scan_lan(part, &flag).await };
+                let found = cx.update(|cx| network(cx, scan)).await;
                 // Fails only if the window is already gone.
                 let more = this.update(cx, |this, cx| {
                     let running = !cancel.load(Ordering::Relaxed);
@@ -224,21 +226,32 @@ impl Picker {
         cx.notify();
     }
 
-    /// Updates the online indicators.
+    /// Updates the online indicators, each as soon as it is known.
     fn check(&self, hosts: Vec<String>, cx: &mut Context<Self>) {
-        let mut checks = realm::check(hosts);
-        cx.spawn(async move |this, cx| {
-            loop {
-                let next = cx.background_spawn(async move { (checks.recv(), checks) });
-                let (result, rest) = next.await;
-                checks = rest;
-                // Every check has answered.
-                let Ok((host, online)) = result else { break };
-                let shown = this.update(cx, |this, cx| {
+        for host in hosts {
+            let online = network(cx, realm::is_online(host.clone()));
+            cx.spawn(async move |this, cx| {
+                let online = online.await;
+                // Fails only if the window is already gone.
+                let _ = this.update(cx, |this, cx| {
                     this.online.insert(host, online);
                     cx.notify();
                 });
-                if shown.is_err() {
+            })
+            .detach();
+        }
+    }
+
+    /// Checks the realms again about once a minute, for as long as the window is open.
+    fn keep_checking(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(check_delay()).await;
+                let checked = this.update(cx, |this, cx| {
+                    let hosts = this.realms.iter().map(|r| r.host.clone()).collect();
+                    this.check(hosts, cx);
+                });
+                if checked.is_err() {
                     return;
                 }
             }
@@ -317,6 +330,21 @@ impl Picker {
     }
 }
 
+/// Runs network I/O in the background.
+fn network<T: Send + 'static>(cx: &App, io: impl Future<Output = T> + Send + 'static) -> Task<T> {
+    // GPUI's test scheduler rejects wake-ups from the I/O thread, so tests wait in place.
+    #[cfg(test)]
+    let io = async move { smol::block_on(io) };
+    cx.background_spawn(io)
+}
+
+/// 50 to 70 seconds, so that players who started together do not ping a server together.
+fn check_delay() -> Duration {
+    // The standard library's hasher is seeded randomly, which is enough here.
+    let random = RandomState::new().hash_one(0);
+    Duration::from_millis(50_000 + random % 20_001)
+}
+
 // The facets and the rune of the hearthstone in the logo. TEXT and MUTED stay readable
 // (WCAG AA) on GROUND, SURFACE and LINE.
 const GROUND: u32 = 0x262c38;
@@ -386,6 +414,66 @@ fn titlebar(window: &Window) -> Div {
             d.child(button("maximize", "□", LINE).on_click(|_, window, _| window.zoom_window()))
         })
         .child(button("close", "✕", CLOSE).on_click(|_, _, cx| cx.quit()))
+}
+
+/// Without a frame there is nothing to drag, so these strips along the edges resize the window.
+fn resize_handles(window: &Window) -> Vec<Div> {
+    let Decorations::Client { tiling } = window.window_decorations() else {
+        return Vec::new();
+    };
+    const EDGE: f32 = 5.;
+    const CORNER: f32 = 12.;
+    let handle = |edge: ResizeEdge, cursor: CursorStyle| {
+        div()
+            .absolute()
+            .occlude()
+            .cursor(cursor)
+            .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                window.start_window_resize(edge)
+            })
+    };
+    let (ns, ew) = (CursorStyle::ResizeUpDown, CursorStyle::ResizeLeftRight);
+    let nwse = CursorStyle::ResizeUpLeftDownRight;
+    let nesw = CursorStyle::ResizeUpRightDownLeft;
+    // Corners come last, to lie on top of the edges. A tiled side cannot be dragged.
+    [
+        (!tiling.top).then(|| handle(ResizeEdge::Top, ns).top_0().w_full().h(px(EDGE))),
+        (!tiling.bottom).then(|| {
+            handle(ResizeEdge::Bottom, ns)
+                .bottom_0()
+                .w_full()
+                .h(px(EDGE))
+        }),
+        (!tiling.left).then(|| handle(ResizeEdge::Left, ew).left_0().h_full().w(px(EDGE))),
+        (!tiling.right).then(|| handle(ResizeEdge::Right, ew).right_0().h_full().w(px(EDGE))),
+        (!tiling.top && !tiling.left).then(|| {
+            handle(ResizeEdge::TopLeft, nwse)
+                .top_0()
+                .left_0()
+                .size(px(CORNER))
+        }),
+        (!tiling.top && !tiling.right).then(|| {
+            handle(ResizeEdge::TopRight, nesw)
+                .top_0()
+                .right_0()
+                .size(px(CORNER))
+        }),
+        (!tiling.bottom && !tiling.left).then(|| {
+            handle(ResizeEdge::BottomLeft, nesw)
+                .bottom_0()
+                .left_0()
+                .size(px(CORNER))
+        }),
+        (!tiling.bottom && !tiling.right).then(|| {
+            handle(ResizeEdge::BottomRight, nwse)
+                .bottom_0()
+                .right_0()
+                .size(px(CORNER))
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// The one button of the app. `focused` marks the one that Enter presses.
@@ -798,6 +886,8 @@ impl Render for Picker {
                     .children(actions)
                     .child(key_hints(hints)),
             )
+            // Last, to lie on top of everything else.
+            .children(resize_handles(window))
     }
 }
 
@@ -846,6 +936,13 @@ fn test_dir(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_about_once_a_minute() {
+        let delays: Vec<_> = (0..100).map(|_| check_delay().as_secs()).collect();
+        assert!(delays.iter().all(|s| (50..=70).contains(s)), "{delays:?}");
+        assert!(delays.iter().any(|s| *s != delays[0]), "no variation");
+    }
 
     #[gpui::test]
     fn picking_updates_the_current_realm(cx: &mut gpui::TestAppContext) {

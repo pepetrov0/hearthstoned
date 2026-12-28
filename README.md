@@ -106,7 +106,7 @@ On start, Hearthstoned:
   - by default, the 254 addresses around each private IPv4 address of your computer, such as `10.7.0.X`
   - or the ones you enter, such as `10.7.1.X, 10.7.2.X`; `X` stands for every number and can replace the last two, so `10.7.X.X` is about 65,000 addresses and takes about 6 minutes
   - only private addresses (`10.*`, `172.16.*` to `172.31.*`, `192.168.*`) are accepted
-- connects to each saved realm to check its status
+- connects to each saved realm to check its status, then again about once a minute (every 50 to 70 seconds)
 - downloads missing icons over HTTPS from each realm's website
 
 > [!WARNING]
@@ -132,3 +132,7 @@ To publish a release, push a version tag such as `v0.1.0`.
 | `src/realm.rs` | Config parsing, LAN scan, status checks, realmlist |
 | `src/store.rs` | Saving `realms.toml` and the app's state          |
 | `src/icon.rs`  | Icon download and cache                           |
+
+## License
+
+[MIT](LICENSE)

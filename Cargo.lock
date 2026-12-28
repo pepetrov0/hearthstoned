@@ -2479,11 +2479,13 @@ name = "hearthstoned"
 version = "1.2.0"
 dependencies = [
  "dns-lookup",
+ "futures",
  "gpui",
  "gpui_platform",
  "if-addrs",
  "image",
  "serde",
+ "smol",
  "toml 1.2.3+spec-1.1.0",
  "toml_edit 0.25.22+spec-1.1.0",
  "ureq",

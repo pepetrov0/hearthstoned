@@ -1,13 +1,15 @@
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
-use std::{fs, io, thread};
+use std::{fs, io};
 
+use futures::stream::{self, StreamExt};
 use serde::Deserialize;
+use smol::Timer;
+use smol::future;
+use smol::net::TcpStream;
 
 /// Port of the WoW login server.
 pub const AUTH_PORT: u16 = 3724;
@@ -61,38 +63,42 @@ pub fn valid_host(host: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || ".-_:".contains(c))
 }
 
-/// Whether the login server behind a realmlist address accepts connections.
-pub fn is_online(host: &str) -> bool {
-    let with_port = host
-        .rsplit_once(':')
-        .and_then(|(name, port)| Some((name, port.parse::<u16>().ok()?)));
-    let addrs = match with_port {
-        // A bare IPv6 address can look like it ends in a port.
-        Some(with_port) if host.parse::<IpAddr>().is_err() => with_port.to_socket_addrs(),
-        _ => (host, AUTH_PORT).to_socket_addrs(),
+/// Whether something accepts connections at `addr` before the time is up.
+async fn connects(addr: SocketAddr, timeout: Duration) -> bool {
+    let connect = async { TcpStream::connect(addr).await.is_ok() };
+    let give_up = async {
+        Timer::after(timeout).await;
+        false
     };
-    addrs.is_ok_and(|mut addrs| {
-        addrs.any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok())
-    })
+    future::or(connect, give_up).await
 }
 
-/// Checks all hosts at once, and sends each result as soon as it is known.
-pub fn check(hosts: Vec<String>) -> Receiver<(String, bool)> {
-    let (sender, results) = mpsc::channel();
-    for host in hosts {
-        let sender = sender.clone();
-        thread::spawn(move || {
-            let online = is_online(&host);
-            // Fails only if the window is already gone.
-            let _ = sender.send((host, online));
-        });
+/// Whether the login server behind a realmlist address accepts connections.
+pub async fn is_online(host: String) -> bool {
+    // The system's name lookup blocks, so it runs on a thread of its own.
+    let addrs = smol::unblock(move || {
+        let with_port = host
+            .rsplit_once(':')
+            .and_then(|(name, port)| Some((name, port.parse::<u16>().ok()?)));
+        let addrs = match with_port {
+            // A bare IPv6 address can look like it ends in a port.
+            Some(with_port) if host.parse::<IpAddr>().is_err() => with_port.to_socket_addrs(),
+            _ => (host.as_str(), AUTH_PORT).to_socket_addrs(),
+        };
+        addrs.map(Vec::from_iter).unwrap_or_default()
+    })
+    .await;
+    for addr in addrs {
+        if connects(addr, Duration::from_secs(3)).await {
+            return true;
+        }
     }
-    results
+    false
 }
 
 /// The host's name as the router knows it, if reverse DNS has one.
-fn lan_name(ip: Ipv4Addr) -> String {
-    short_name(dns_lookup::lookup_addr(&ip.into()).ok())
+async fn lan_name(ip: Ipv4Addr) -> String {
+    short_name(smol::unblock(move || dns_lookup::lookup_addr(&ip.into()).ok()).await)
 }
 
 fn short_name(found: Option<String>) -> String {
@@ -107,7 +113,7 @@ fn short_name(found: Option<String>) -> String {
 }
 
 // Higher overflows the Linux neighbour table on a /16, and servers get missed.
-const SCAN_WORKERS: usize = 128;
+const SCAN_CONNECTIONS: usize = 128;
 
 /// The ranges to scan by default, such as `10.7.0.X`: one around each private address of
 /// this computer.
@@ -176,34 +182,25 @@ pub fn targets(ranges: &str) -> Result<Vec<Ipv4Addr>, String> {
 }
 
 /// Finds the machines that accept connections on the login port, until `cancel` is set.
-pub fn scan_lan(targets: Vec<Ipv4Addr>, cancel: &AtomicBool) -> Vec<Realm> {
-    let queue = Mutex::new(targets.into_iter());
-    let probe = || {
-        let mut found = Vec::new();
-        while !cancel.load(Ordering::Relaxed) {
-            let Some(ip) = queue.lock().ok().and_then(|mut q| q.next()) else {
-                break;
-            };
-            let addr = SocketAddr::from((ip, AUTH_PORT));
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(700)).is_ok() {
-                found.push(Realm {
-                    name: lan_name(ip),
-                    host: ip.to_string(),
-                    version: None,
-                    lan: true,
-                });
-            }
+pub async fn scan_lan(targets: Vec<Ipv4Addr>, cancel: &AtomicBool) -> Vec<Realm> {
+    let probe = async |ip: Ipv4Addr| {
+        let addr = SocketAddr::from((ip, AUTH_PORT));
+        if cancel.load(Ordering::Relaxed) || !connects(addr, Duration::from_millis(700)).await {
+            return None;
         }
-        found
+        Some(Realm {
+            name: lan_name(ip).await,
+            host: ip.to_string(),
+            version: None,
+            lan: true,
+        })
     };
-    thread::scope(|scope| {
-        let workers: Vec<_> = (0..SCAN_WORKERS).map(|_| scope.spawn(probe)).collect();
-        workers
-            .into_iter()
-            .filter_map(|w| w.join().ok())
-            .flatten()
-            .collect()
-    })
+    stream::iter(targets)
+        .map(probe)
+        .buffer_unordered(SCAN_CONNECTIONS)
+        .filter_map(async |found| found)
+        .collect()
+        .await
 }
 
 /// The entries of `dir` with this name in any case, as the game's files are spelled in
@@ -358,9 +355,23 @@ mod tests {
     fn checks_online() {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let host = server.local_addr().unwrap().to_string();
-        assert!(is_online(&host));
+        assert!(smol::block_on(is_online(host.clone())));
         drop(server);
-        assert!(!is_online(&host));
+        assert!(!smol::block_on(is_online(host)));
+    }
+
+    #[test]
+    fn scans_until_cancelled() {
+        // Skipped if a login server, or anything else, already has the port.
+        let Ok(_server) = std::net::TcpListener::bind(("127.0.0.1", AUTH_PORT)) else {
+            return;
+        };
+        let scan = |cancelled| {
+            let cancel = AtomicBool::new(cancelled);
+            smol::block_on(scan_lan(vec![Ipv4Addr::LOCALHOST], &cancel))
+        };
+        assert_eq!(scan(false)[0].host, "127.0.0.1");
+        assert!(scan(true).is_empty());
     }
 
     #[test]
