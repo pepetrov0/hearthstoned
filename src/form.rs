@@ -106,16 +106,14 @@ impl Picker {
                 }
                 self.save_state();
                 let replaced = old.as_deref().unwrap_or(&realm.host);
+                let host = realm.host.clone();
                 match self.realms.iter().position(|r| r.host == replaced) {
-                    Some(i) => {
-                        self.realms[i] = realm;
-                        self.selected = i;
-                    }
-                    None => {
-                        self.selected = self.realms.len();
-                        self.realms.push(realm);
-                    }
+                    Some(i) => self.realms[i] = realm,
+                    None => self.realms.push(realm),
                 }
+                crate::realm::sort(&mut self.realms);
+                let saved = self.realms.iter().position(|r| r.host == host);
+                self.selected = saved.unwrap_or(0);
                 self.scroll.scroll_to_item(self.selected);
             }
             Err(e) => form.error = e,

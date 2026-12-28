@@ -51,7 +51,7 @@ impl Picker {
             })
             .map_err(|e| e.to_string())
             .and_then(|text| realm::parse(&text).map_err(|e| e.to_string()));
-        let (realms, message) = match config {
+        let (mut realms, message) = match config {
             Ok((realms, bad)) if bad.is_empty() => (realms, String::new()),
             Ok((realms, bad)) => (
                 realms,
@@ -59,6 +59,7 @@ impl Picker {
             ),
             Err(e) => (Vec::new(), format!("Cannot load realms.toml: {e}")),
         };
+        realm::sort(&mut realms);
 
         Self {
             online: HashMap::new(),
@@ -127,7 +128,13 @@ impl Picker {
         if let Err(e) = store::save_realm(&file, None, &realm.name, &realm.host, "", true) {
             self.message = e;
         }
+        // The selection follows its realm, not its position.
+        let selected = self.realms.get(self.selected).map(|r| r.host.clone());
         self.realms.push(realm);
+        realm::sort(&mut self.realms);
+        if let Some(host) = selected {
+            self.selected = self.realms.iter().position(|r| r.host == host).unwrap_or(0);
+        }
     }
 
     /// Updates the online indicators, and removes realms that have been gone too long.

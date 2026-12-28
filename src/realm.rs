@@ -38,6 +38,11 @@ pub fn parse(text: &str) -> Result<(Vec<Realm>, Vec<String>), toml::de::Error> {
     Ok((realms, bad.into_iter().map(|r| r.name).collect()))
 }
 
+/// By name, ignoring case; the host settles equal names.
+pub fn sort(realms: &mut [Realm]) {
+    realms.sort_by_cached_key(|r| (r.name.to_lowercase(), r.host.clone()));
+}
+
 // The host goes verbatim into a file the game executes.
 pub fn valid_host(host: &str) -> bool {
     !host.is_empty()
@@ -188,6 +193,15 @@ mod tests {
         assert_eq!(realms[0].host, "x.org:3724");
         assert_eq!(bad, ["injection"]);
         assert!(parse("[[realm]]\nname = \"no host\"").is_err());
+    }
+
+    #[test]
+    fn sorts_by_name_then_host() {
+        let (mut realms, _) =
+            parse("realm = [{name='b',host='1'},{name='a',host='3'},{name='A',host='2'}]").unwrap();
+        sort(&mut realms);
+        let hosts: Vec<_> = realms.iter().map(|r| r.host.as_str()).collect();
+        assert_eq!(hosts, ["2", "3", "1"]);
     }
 
     #[test]
