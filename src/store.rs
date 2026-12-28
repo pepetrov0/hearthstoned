@@ -7,7 +7,7 @@ use std::{fs, io};
 use serde::{Deserialize, Serialize};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
-use crate::realm::{self, Realm};
+use crate::realm::{self, Realm, Scan};
 
 /// How long a realm may be unreachable before it is removed, in seconds.
 const EXPIRY: u64 = 7 * 24 * 60 * 60;
@@ -15,6 +15,8 @@ const EXPIRY: u64 = 7 * 24 * 60 * 60;
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct State {
+    /// `None` until the user has said whether to scan.
+    pub scan: Option<Scan>,
     /// Removed by the user, so the scan must not add them again.
     pub hidden: BTreeSet<String>,
     /// When each unreachable host first failed to answer, in Unix time.

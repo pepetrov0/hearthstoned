@@ -1,10 +1,12 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::{fs, io, thread};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Port of the WoW login server.
 const AUTH_PORT: u16 = 3724;
@@ -98,38 +100,79 @@ fn short_name(found: Option<String>) -> String {
     }
 }
 
-/// Finds machines on the local networks that accept connections on the login port.
-pub fn scan_lan() -> io::Result<Vec<Realm>> {
-    let mut targets = BTreeSet::new();
-    for iface in if_addrs::get_if_addrs()? {
-        if let std::net::IpAddr::V4(ip) = iface.ip()
-            && ip.is_private()
-        {
+/// How far to look for servers.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scan {
+    #[default]
+    Off,
+    Local,
+    Wide,
+}
+
+// Higher overflows the Linux neighbour table on a /16, and servers get missed.
+const SCAN_WORKERS: usize = 128;
+
+/// The `/24` around each private address, or with `wide` the rest of its `/16`.
+fn targets(ips: &[Ipv4Addr], wide: bool) -> BTreeSet<Ipv4Addr> {
+    let private = || ips.iter().filter(|ip| ip.is_private());
+    let local: BTreeSet<Ipv4Addr> = private()
+        .flat_map(|ip| {
             let [a, b, c, _] = ip.octets();
-            // shortcut: assumes /24 subnets, use the interface netmask if LANs are larger.
-            targets.extend((1..255).map(|d| Ipv4Addr::new(a, b, c, d)));
-        }
-    }
-    let probes: Vec<_> = targets
-        .into_iter()
-        .map(|ip| {
-            thread::spawn(move || {
-                let addr = SocketAddr::from((ip, AUTH_PORT));
-                TcpStream::connect_timeout(&addr, Duration::from_millis(700))
-                    .is_ok()
-                    .then(|| Realm {
-                        name: lan_name(ip),
-                        host: ip.to_string(),
-                        version: None,
-                        lan: true,
-                    })
-            })
+            (1..255).map(move |d| Ipv4Addr::new(a, b, c, d))
         })
         .collect();
-    Ok(probes
-        .into_iter()
-        .filter_map(|p| p.join().ok().flatten())
-        .collect())
+    if !wide {
+        return local;
+    }
+    private()
+        .flat_map(|ip| {
+            let [a, b, ..] = ip.octets();
+            (1..u16::MAX).map(move |n| {
+                let [c, d] = n.to_be_bytes();
+                Ipv4Addr::new(a, b, c, d)
+            })
+        })
+        .filter(|ip| !local.contains(ip))
+        .collect()
+}
+
+/// Finds machines that accept connections on the login port, until `cancel` is set.
+pub fn scan_lan(wide: bool, cancel: &AtomicBool) -> io::Result<Vec<Realm>> {
+    let ips: Vec<Ipv4Addr> = if_addrs::get_if_addrs()?
+        .iter()
+        .filter_map(|iface| match iface.ip() {
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(_) => None,
+        })
+        .collect();
+    let queue = Mutex::new(targets(&ips, wide).into_iter());
+    let probe = || {
+        let mut found = Vec::new();
+        while !cancel.load(Ordering::Relaxed) {
+            let Some(ip) = queue.lock().ok().and_then(|mut q| q.next()) else {
+                break;
+            };
+            let addr = SocketAddr::from((ip, AUTH_PORT));
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(700)).is_ok() {
+                found.push(Realm {
+                    name: lan_name(ip),
+                    host: ip.to_string(),
+                    version: None,
+                    lan: true,
+                });
+            }
+        }
+        found
+    };
+    Ok(thread::scope(|scope| {
+        let workers: Vec<_> = (0..SCAN_WORKERS).map(|_| scope.spawn(probe)).collect();
+        workers
+            .into_iter()
+            .filter_map(|w| w.join().ok())
+            .flatten()
+            .collect()
+    }))
 }
 
 /// Points the client in `dir` at `host`.
@@ -209,6 +252,16 @@ mod tests {
         assert_eq!(short_name(Some("pc.lan".into())), "pc");
         assert_eq!(short_name(Some("192.168.1.2".into())), "LAN realm");
         assert_eq!(short_name(None), "LAN realm");
+    }
+
+    #[test]
+    fn picks_scan_targets() {
+        let ips = [Ipv4Addr::new(10, 7, 0, 169), Ipv4Addr::new(8, 8, 8, 8)];
+        let (local, wide) = (targets(&ips, false), targets(&ips, true));
+        assert_eq!(local.len(), 254);
+        assert_eq!(local.len() + wide.len(), 65534);
+        assert!(wide.contains(&Ipv4Addr::new(10, 7, 200, 1)));
+        assert!(local.is_disjoint(&wide));
     }
 
     #[test]

@@ -355,6 +355,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hearthstoned-form-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("realms.toml"), "").unwrap();
+        std::fs::create_dir_all(dir.join(".hearthstoned")).unwrap();
+        std::fs::write(dir.join(crate::STATE), "scan = \"off\"").unwrap();
 
         let (picker, cx) = cx.add_window_view(|_, cx| Picker::new(dir.clone(), cx));
         cx.update(|window, cx| window.focus(&picker.read(cx).focus.clone(), cx));

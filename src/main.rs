@@ -5,10 +5,12 @@ mod icon;
 #[cfg(target_os = "linux")]
 mod launcher;
 mod realm;
+mod settings;
 mod store;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +19,7 @@ use gpui::{
     Image, ImageFormat, KeyDownEvent, MouseButton, ScrollHandle, Stateful, TitlebarOptions, Window,
     WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
-use realm::Realm;
+use realm::{Realm, Scan};
 
 const CONFIG: &str = "realms.toml";
 const STATE: &str = ".hearthstoned/state.toml";
@@ -26,7 +28,14 @@ struct Picker {
     dir: PathBuf,
     realms: Vec<Realm>,
     selected: usize,
-    scanning: bool,
+    /// Set while a scan runs; true once it has moved on to the wider network.
+    scanning: Option<bool>,
+    /// Stops the running scan.
+    scan_cancel: Arc<AtomicBool>,
+    /// The highlighted choice, while the settings are open.
+    settings: Option<usize>,
+    /// Whether "Yes" is highlighted when asking to scan.
+    consent_yes: bool,
     message: String,
     /// The "add realm" form, while it is open.
     form: Option<form::Form>,
@@ -69,7 +78,10 @@ impl Picker {
             dir,
             realms,
             selected: 0,
-            scanning: false,
+            scanning: None,
+            scan_cancel: Arc::default(),
+            settings: None,
+            consent_yes: false,
             message,
             form: None,
             lan_found: 0,
@@ -88,32 +100,67 @@ impl Picker {
         self.state.forget_unlisted(&hosts);
         self.check(hosts, cx);
 
-        self.scanning = true;
-        let scan = cx.background_executor().spawn(async { realm::scan_lan() });
+        self.start_scan(cx);
+    }
+
+    /// Replaces any running scan with one that follows the current setting.
+    fn start_scan(&mut self, cx: &mut Context<Self>) {
+        self.scan_cancel.store(true, Ordering::Relaxed);
+        self.scan_cancel = Arc::default();
+        self.scanning = None;
+        self.lan_found = 0;
+        // The nearby addresses go first, so their realms show up without waiting for the rest.
+        let passes: &[bool] = match self.state.scan {
+            None | Some(Scan::Off) => return,
+            Some(Scan::Local) => &[false],
+            Some(Scan::Wide) => &[false, true],
+        };
+        self.scanning = Some(false);
+        let cancel = self.scan_cancel.clone();
         cx.spawn(async move |this, cx| {
-            let found = scan.await;
-            // Fails only if the window is already gone.
-            let _ = this.update(cx, |this, cx| {
-                this.scanning = false;
-                match found {
-                    Ok(found) => {
-                        this.lan_found = found.len();
-                        // Keep the "add realm" row selected if it was.
-                        let on_add = this.selected == this.realms.len();
-                        for realm in found {
-                            this.discovered(realm);
+            for &wide in passes {
+                let flag = cancel.clone();
+                let found = cx
+                    .background_executor()
+                    .spawn(async move { realm::scan_lan(wide, &flag) })
+                    .await;
+                // Fails only if the window is already gone.
+                let more = this.update(cx, |this, cx| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    cx.notify();
+                    match found {
+                        Ok(found) => {
+                            this.add_found(found);
+                            this.scanning = passes.last().filter(|&&last| last != wide).copied();
                         }
-                        if on_add {
-                            this.selected = this.realms.len();
+                        Err(e) => {
+                            this.message = format!("LAN scan failed: {e}");
+                            this.scanning = None;
                         }
                     }
-                    Err(e) => this.message = format!("LAN scan failed: {e}"),
+                    this.scanning.is_some()
+                });
+                if !more.unwrap_or(false) {
+                    break;
                 }
-                this.save_state();
-                cx.notify();
-            });
+            }
         })
         .detach();
+    }
+
+    fn add_found(&mut self, found: Vec<Realm>) {
+        self.lan_found += found.len();
+        // Keep the "add realm" row selected if it was.
+        let on_add = self.selected == self.realms.len();
+        for realm in found {
+            self.discovered(realm);
+        }
+        if on_add {
+            self.selected = self.realms.len();
+        }
+        self.save_state();
     }
 
     /// Saves a realm the scan found, unless the user removed it earlier.
@@ -223,8 +270,14 @@ impl Picker {
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.state.scan.is_none() {
+            return self.consent_key(event, cx);
+        }
         if self.form.is_some() {
             return self.form_key(event, cx);
+        }
+        if self.settings.is_some() {
+            return self.settings_key(event, cx);
         }
         match event.keystroke.key.as_str() {
             "up" => self.selected = self.selected.saturating_sub(1),
@@ -233,6 +286,7 @@ impl Picker {
             "enter" if self.selected == self.realms.len() => self.open_form(cx),
             "enter" => self.pick(self.selected, cx),
             "e" | "f2" => self.open_edit(self.selected, cx),
+            "s" => self.open_settings(cx),
             "escape" => cx.quit(),
             _ => return,
         }
@@ -502,12 +556,16 @@ impl Picker {
             .on_click(cx.listener(|this, _, _, cx| this.open_form(cx)))
     }
 
-    fn footer(&self) -> Div {
+    fn footer(&self, cx: &mut Context<Self>) -> Div {
         let status = match (self.scanning, self.lan_found) {
-            (true, _) => "Scanning the local network…".into(),
-            (false, 0) => "No LAN realms found".into(),
-            (false, 1) => "1 LAN realm found".into(),
-            (false, n) => format!("{n} LAN realms found"),
+            (Some(false), _) => "Scanning the local network…".into(),
+            (Some(true), _) => "Scanning the wider network…".into(),
+            (None, _) if matches!(self.state.scan, None | Some(Scan::Off)) => {
+                "Network scan is off".into()
+            }
+            (None, 0) => "No LAN realms found".into(),
+            (None, 1) => "1 LAN realm found".into(),
+            (None, n) => format!("{n} LAN realms found"),
         };
         div()
             .flex()
@@ -521,15 +579,36 @@ impl Picker {
             .when(!self.message.is_empty(), |d| {
                 d.child(div().text_color(rgb(ERROR)).child(self.message.clone()))
             })
-            .when(self.scanning, |d| d.child(scan_bar()))
-            .child(div().text_color(rgb(MUTED)).child(status))
+            .when(self.scanning.is_some(), |d| d.child(scan_bar()))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_color(rgb(MUTED))
+                    .child(status)
+                    .when(
+                        self.state.scan.is_some() && self.form.is_none() && self.settings.is_none(),
+                        |d| {
+                            d.child(
+                                div()
+                                    .id("settings")
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(rgb(TEXT)))
+                                    .child("Settings")
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                            )
+                        },
+                    ),
+            )
     }
 }
 
 impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.form {
+            _ if self.state.scan.is_none() => self.consent_view(cx),
             Some(form) => self.form_view(form, cx),
+            None if self.settings.is_some() => self.settings_view(cx),
             None => {
                 let rows: Vec<_> = self
                     .realms
@@ -564,7 +643,7 @@ impl Render for Picker {
             )
             .child(content.flex_1().min_h_0())
             .child(self.text_input(cx))
-            .child(self.footer())
+            .child(self.footer(cx))
     }
 }
 

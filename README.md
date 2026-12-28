@@ -19,7 +19,7 @@ Hearthstoned saves you from editing `realmlist.wtf` by hand. Pick a realm from t
 ## Features
 
 - **One-click switching**: updates `realmlist.wtf` and keeps your other settings, such as `set patchlist`
-- **LAN discovery**: finds servers on your local network and adds them to the list
+- **LAN discovery**: if you allow it, finds servers on your local network and adds them to the list
 - **Online status**: shows which realms accept connections
 - **Realm management**: add, edit and remove realms in the app, or edit `realms.toml` yourself
 - **Realm icons**: uses the favicon of the server's website when there is one
@@ -51,7 +51,10 @@ Run `hearthstoned`, choose a realm, then start the game as you normally do. Hear
 | Realm list | `↑` / `↓`     | Move the selection             |
 | Realm list | `Enter`       | Pick the realm, or add one     |
 | Realm list | `E` / `F2`    | Edit the selected realm        |
+| Realm list | `S`           | Open the settings              |
 | Realm list | `Esc`         | Quit                           |
+| Settings   | `↑` / `↓`, `Enter` | Choose how far to scan    |
+| Settings   | `Esc`         | Close                          |
 | Form       | `Tab`, `↑`, `↓` | Move between fields          |
 | Form       | `Enter`       | Go to the address, or save     |
 | Form       | `Ctrl+Delete` | Remove the realm being edited  |
@@ -86,12 +89,17 @@ The `.hearthstoned` folder holds cached icons and the app's notes, such as which
 
 On start, Hearthstoned:
 
-- connects to port `3724` of every address in each private IPv4 `/24` network your computer is on
+- scans for servers by connecting to port `3724`, as far as **Settings** says:
+  - **This network**: every address in each private IPv4 `/24` network your computer is on
+  - **Wider network**: the same, then the rest of each `/16` (about 65,000 addresses, several minutes)
+  - **Off**: no scan
 - connects to each saved realm to check its status
 - downloads missing icons over HTTPS from each realm's website
 
 > [!WARNING]
 > The LAN scan is a port scan. On a work, school or public network, this may be against the rules or trigger security alerts.
+
+Nothing is scanned until you answer **Yes** to the question on first launch. **No** sets the scan to **Off**.
 
 ## Development
 
