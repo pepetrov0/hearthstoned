@@ -1,16 +1,19 @@
-//! The settings screen, and the first-launch question about scanning.
+//! The settings screen, and the first-launch questions about the game folder and scanning.
 
-use gpui::{Context, Div, KeyDownEvent, Stateful, div, prelude::*, px, rgb};
+use std::path::PathBuf;
+
+use gpui::{Context, Div, KeyDownEvent, PathPromptOptions, Stateful, div, prelude::*, px, rgb};
 
 use crate::form::TextField;
 use crate::realm;
-use crate::store::Scan;
+use crate::store::{self, Scan};
 use crate::{
-    GLOW, LINE, MUTED, Picker, SURFACE, Screen, button, error_text, primary_button, title,
+    GLOW, LINE, MONO, MUTED, Picker, SURFACE, Screen, button, error_text, primary_button, title,
 };
 
 /// The settings as shown; nothing changes until they are saved.
 pub struct Settings {
+    pub game: PathBuf,
     pub on: bool,
     pub ranges: TextField,
     pub error: String,
@@ -26,6 +29,7 @@ impl Picker {
             ),
         };
         self.screen = Screen::Settings(Settings {
+            game: self.state.game.clone().unwrap_or_default(),
             on: self.state.scan == Some(Scan::On),
             ranges: TextField::new(ranges),
             error,
@@ -52,12 +56,111 @@ impl Picker {
                 ranges.clear();
             }
         }
+        let game = Some(settings.game.clone());
         self.screen = Screen::List;
+        if game != self.state.game {
+            self.message.clear();
+            self.current = game.as_deref().and_then(realm::read_realmlist);
+            self.state.game = game;
+            self.save_state();
+        }
         if Some(scan) != self.state.scan || ranges != self.state.scan_ranges {
             self.state.scan_ranges = ranges;
             self.set_scan(scan, cx);
         }
         cx.notify();
+    }
+
+    /// Opens the system's folder dialog.
+    fn choose_game(&mut self, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = match answer.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(game) => Ok(game),
+                    None => return,
+                },
+                Ok(Err(e)) => Err(format!("Cannot open the folder dialog: {e}")),
+                // Cancelled.
+                _ => return,
+            };
+            let _ = this.update(cx, |this, cx| {
+                let result = result.and_then(|game| this.set_game(game, cx));
+                let error = result.err().unwrap_or_default();
+                match &mut this.screen {
+                    Screen::Settings(settings) => settings.error = error,
+                    Screen::Game => this.message = error,
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// In the settings, `game` is only shown until they are saved.
+    fn set_game(&mut self, game: PathBuf, cx: &mut Context<Self>) -> Result<(), String> {
+        if !realm::has_game(&game) {
+            return Err(format!("Wow.exe not found in {}", game.display()));
+        }
+        match &mut self.screen {
+            Screen::Settings(settings) => settings.game = game,
+            Screen::Game => {
+                store::import(&game, &self.dir)
+                    .map_err(|e| format!("Cannot copy your realms from the game folder: {e}"))?;
+                let mut state = store::State::load(&self.dir);
+                state.game = Some(game);
+                state
+                    .save(&self.dir)
+                    .map_err(|e| format!("Cannot save state.toml: {e}"))?;
+                // Loads what was copied. The window keeps its focus.
+                let focus = self.focus.clone();
+                *self = Self::new(self.dir.clone(), cx);
+                self.focus = focus;
+                self.start(cx);
+            }
+            // The screen was closed while the dialog was open.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn game_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "enter" => self.choose_game(cx),
+            "escape" => cx.quit(),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    pub fn game_view(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id("game")
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_4()
+            .child(title("Where is your game?"))
+            .child(div().child("Choose your World of Warcraft folder, the one with Wow.exe."))
+            .child(
+                div()
+                    .text_color(rgb(MUTED))
+                    .child("You can change this in Settings."),
+            )
+            .children(error_text(&self.message))
+            .child(
+                div().flex().child(
+                    primary_button("choose-game", "Choose folder")
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_game(cx))),
+                ),
+            )
     }
 
     fn turn_scan(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -136,6 +239,7 @@ impl Picker {
             return;
         };
         match event.keystroke.key.as_str() {
+            "o" if event.keystroke.modifiers.secondary(cx) => self.choose_game(cx),
             "up" => settings.on = false,
             "down" => settings.on = true,
             "tab" => settings.on = !settings.on,
@@ -196,6 +300,19 @@ impl Picker {
             .flex_col()
             .gap_2()
             .p_4()
+            .child(title("Game folder"))
+            .child(
+                div()
+                    .font_family(MONO)
+                    .text_sm()
+                    .child(settings.game.display().to_string()),
+            )
+            .child(
+                div().flex().pb_2().child(
+                    button("choose-game", "Change folder", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_game(cx))),
+                ),
+            )
             .child(title("Network scan"))
             .child(choice(false, "Off", "Do not look for servers."))
             .child(choice(
@@ -239,8 +356,16 @@ mod tests {
     use super::*;
 
     #[gpui::test]
-    fn asks_before_scanning(cx: &mut TestAppContext) {
+    fn asks_for_the_game_then_the_scan(cx: &mut TestAppContext) {
         let dir = crate::test_dir("consent");
+        // A game folder with the files of an older version.
+        let game = crate::test_dir("consent-game");
+        let realms = "[[realm]]\nname = \"m\"\nhost = \"127.0.0.1:1\"\n";
+        std::fs::write(game.join("realms.toml"), realms).unwrap();
+        std::fs::create_dir(game.join(".hearthstoned")).unwrap();
+        let old_state = "hidden = [\"a.org\"]";
+        std::fs::write(game.join(".hearthstoned/state.toml"), old_state).unwrap();
+        std::fs::write(game.join("realmlist.wtf"), "set realmlist 127.0.0.1:1").unwrap();
 
         let (picker, cx) = cx.add_window_view(|_, cx| {
             let mut picker = Picker::new(dir.clone(), cx);
@@ -248,7 +373,24 @@ mod tests {
             picker
         });
         cx.update(|window, cx| window.focus(&picker.read(cx).focus.clone(), cx));
+
+        // Without Wow.exe the folder is refused.
+        cx.simulate_keystrokes("enter");
+        cx.simulate_path_prompt_response(|_| Some(vec![game.clone()]));
+        cx.run_until_parked();
         picker.read_with(cx, |picker, _| {
+            assert!(matches!(picker.screen, Screen::Game));
+            assert!(picker.message.contains("Wow.exe not found"));
+        });
+        std::fs::write(game.join("Wow.exe"), "").unwrap();
+        cx.simulate_keystrokes("enter");
+        cx.simulate_path_prompt_response(|_| Some(vec![game.clone()]));
+        cx.run_until_parked();
+
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(picker.realms[0].name, "m");
+            assert_eq!(picker.current.as_deref(), Some("127.0.0.1:1"));
+            assert!(picker.state.hidden.contains("a.org"));
             assert!(matches!(picker.screen, Screen::Consent { yes: false }));
             assert!(!picker.scanning);
         });
@@ -258,14 +400,34 @@ mod tests {
         picker.read_with(cx, |picker, _| assert!(!picker.scanning));
         let state = crate::store::State::load(&dir);
         assert_eq!(state.scan, Some(Scan::Off));
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(state.game.as_ref(), Some(&game));
+
+        // In the settings, another folder counts once they are saved.
+        let other = crate::test_dir("consent-other");
+        std::fs::write(other.join("Wow.exe"), "").unwrap();
+        cx.simulate_keystrokes("s ctrl-o");
+        cx.simulate_path_prompt_response(|_| Some(vec![other.clone()]));
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(picker.state.game.as_ref(), Some(&game))
+        });
+        cx.simulate_keystrokes("enter");
+        picker.read_with(cx, |picker, _| assert_eq!(picker.current, None));
+        let state = crate::store::State::load(&dir);
+        assert_eq!(state.game.as_ref(), Some(&other));
+        for dir in [dir, game, other] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[gpui::test]
     fn turns_the_scan_off(cx: &mut TestAppContext) {
         let dir = crate::test_dir("settings");
-        std::fs::create_dir_all(dir.join(".hearthstoned")).unwrap();
-        std::fs::write(dir.join(crate::store::STATE), "scan = \"local\"").unwrap();
+        std::fs::write(
+            dir.join(crate::store::STATE),
+            "game = \"wow\"\nscan = \"local\"",
+        )
+        .unwrap();
 
         let (picker, cx) = cx.add_window_view(|_, cx| Picker::new(dir.clone(), cx));
         cx.update(|window, cx| window.focus(&picker.read(cx).focus.clone(), cx));

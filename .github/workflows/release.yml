@@ -26,9 +26,16 @@ jobs:
             libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
       - run: cargo test --locked
       - run: cargo build --release --locked
-      # A tarball keeps the executable bit.
+      # Laid out to be extracted into /usr/local. Only files are listed, as root, so that
+      # extracting does not change the owner or mode of the folders already there.
       - if: runner.os == 'Linux'
-        run: tar -czf hearthstoned-linux-x86_64.tar.gz -C target/release hearthstoned
+        run: |
+          install -Dm755 target/release/hearthstoned dist/bin/hearthstoned
+          install -Dm644 assets/hearthstoned.desktop dist/share/applications/hearthstoned.desktop
+          install -Dm644 assets/logo.svg dist/share/icons/hicolor/scalable/apps/hearthstoned.svg
+          tar -czf hearthstoned-linux-x86_64.tar.gz --owner=0 --group=0 -C dist \
+            bin/hearthstoned share/applications/hearthstoned.desktop \
+            share/icons/hicolor/scalable/apps/hearthstoned.svg
       - if: runner.os == 'Windows'
         run: Compress-Archive target/release/hearthstoned.exe hearthstoned-windows-x86_64.zip
       - uses: actions/upload-artifact@v4

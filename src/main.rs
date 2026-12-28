@@ -2,8 +2,6 @@
 
 mod form;
 mod icon;
-#[cfg(target_os = "linux")]
-mod launcher;
 mod realm;
 mod settings;
 mod store;
@@ -24,6 +22,8 @@ use store::Scan;
 
 /// What the window shows.
 enum Screen {
+    /// Asks where the game is, on first launch.
+    Game,
     /// Asks whether to scan. `yes` is whether "Yes" is highlighted.
     Consent {
         yes: bool,
@@ -57,7 +57,7 @@ struct Picker {
 }
 
 impl Picker {
-    /// `dir` holds the configuration, the icon cache and the game.
+    /// `dir` holds the realms and the state.
     fn new(dir: PathBuf, cx: &mut Context<Self>) -> Self {
         let (mut realms, message) = match store::load_realms(&dir) {
             Ok((realms, bad)) if bad.is_empty() => (realms, String::new()),
@@ -68,20 +68,21 @@ impl Picker {
             Err(e) => (Vec::new(), format!("Cannot load realms.toml: {e}")),
         };
         realm::sort(&mut realms);
-        let current = realm::read_realmlist(&dir);
+        let state = store::State::load(&dir);
+        let current = state.game.as_deref().and_then(realm::read_realmlist);
         let selected = realms
             .iter()
             .position(|r| current.as_deref().is_some_and(|host| r.is_at(host)))
             .unwrap_or(0);
         let scroll = ScrollHandle::new();
         scroll.scroll_to_item(selected);
-        let state = store::State::load(&dir);
 
         Self {
             online: HashMap::new(),
-            screen: match state.scan {
-                None => Screen::Consent { yes: false },
-                Some(_) => Screen::List,
+            screen: match (&state.game, state.scan) {
+                (None, _) => Screen::Game,
+                (_, None) => Screen::Consent { yes: false },
+                _ => Screen::List,
             },
             state,
             dir,
@@ -99,8 +100,11 @@ impl Picker {
     }
 
     /// Starts the background work: checking the realms, scanning the network and
-    /// downloading icons.
+    /// downloading icons. Waits until the game folder is known, as that can bring realms.
     fn start(&mut self, cx: &mut Context<Self>) {
+        if self.state.game.is_none() {
+            return;
+        }
         let hosts: Vec<String> = self.realms.iter().map(|r| r.host.clone()).collect();
         self.check(hosts.clone(), cx);
         self.start_scan(cx);
@@ -244,12 +248,12 @@ impl Picker {
 
     fn save_state(&mut self) {
         if let Err(e) = self.state.save(&self.dir) {
-            self.message = format!("Cannot save .hearthstoned/state.toml: {e}");
+            self.message = format!("Cannot save state.toml: {e}");
         }
     }
 
     fn load_icon(&self, host: String, cx: &mut Context<Self>) {
-        let cache = self.dir.join(store::FOLDER);
+        let cache = store::cache_dir();
         let fetch = cx.background_spawn({
             let host = host.clone();
             async move { icon::fetch(&host, &cache) }
@@ -270,10 +274,11 @@ impl Picker {
         let Some(realm) = self.realms.get(index) else {
             return;
         };
-        let result = if realm::has_game(&self.dir) {
-            realm::write_realmlist(&self.dir, &realm.host).map_err(|e| e.to_string())
-        } else {
-            Err("Wow.exe not found. Put this program in the game folder.".into())
+        let result = match &self.state.game {
+            Some(game) if realm::has_game(game) => {
+                realm::write_realmlist(game, &realm.host).map_err(|e| e.to_string())
+            }
+            _ => Err("Wow.exe not found. Choose the game folder in Settings.".into()),
         };
         match result {
             Ok(()) => cx.quit(),
@@ -286,6 +291,7 @@ impl Picker {
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         match self.screen {
+            Screen::Game => return self.game_key(event, cx),
             Screen::Consent { .. } => return self.consent_key(event, cx),
             Screen::Form(_) => return self.form_key(event, cx),
             Screen::Settings(_) => return self.settings_key(event, cx),
@@ -728,6 +734,10 @@ impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut actions = None;
         let (content, hints): (_, &[_]) = match &self.screen {
+            Screen::Game => (
+                self.game_view(cx),
+                &[("Enter", "Choose folder"), ("Esc", "Quit")],
+            ),
             Screen::Consent { yes } => (
                 self.consent_view(*yes, cx),
                 &[("← →", "Move"), ("Enter", "Choose"), ("Esc", "Quit")],
@@ -738,7 +748,12 @@ impl Render for Picker {
             ),
             Screen::Settings(settings) => (
                 self.settings_view(settings, cx),
-                &[("↑ ↓", "Move"), ("Enter", "Save"), ("Esc", "Cancel")],
+                &[
+                    ("↑ ↓", "Move"),
+                    ("Ctrl+O", "Game folder"),
+                    ("Enter", "Save"),
+                    ("Esc", "Cancel"),
+                ],
             ),
             Screen::List => {
                 actions = Some(self.actions(cx));
@@ -802,13 +817,7 @@ fn main() {
             app_id: Some("hearthstoned".into()),
             ..Default::default()
         };
-        // Everything is looked up beside the executable, not in the working directory.
-        let dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(PathBuf::from))
-            .unwrap_or_default();
-        #[cfg(target_os = "linux")]
-        launcher::register();
+        let dir = store::config_dir();
         cx.open_window(options, |window, cx| {
             let picker = cx.new(|cx| {
                 let mut picker = Picker::new(dir, cx);

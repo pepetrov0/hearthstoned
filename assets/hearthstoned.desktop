@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Hearthstoned
+Comment=Pick a World of Warcraft realm
+Exec=hearthstoned
+Icon=hearthstoned
+Categories=Game;
+StartupWMClass=hearthstoned

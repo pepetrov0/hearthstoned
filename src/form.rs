@@ -402,8 +402,7 @@ mod tests {
     fn adds_a_realm_by_keyboard(cx: &mut TestAppContext) {
         let dir = crate::test_dir("form");
         std::fs::write(dir.join("realms.toml"), "").unwrap();
-        std::fs::create_dir_all(dir.join(".hearthstoned")).unwrap();
-        std::fs::write(dir.join(store::STATE), "scan = \"off\"").unwrap();
+        std::fs::write(dir.join(store::STATE), "game = \"wow\"\nscan = \"off\"").unwrap();
 
         let (picker, cx) = cx.add_window_view(|_, cx| Picker::new(dir.clone(), cx));
         cx.update(|window, cx| window.focus(&picker.read(cx).focus.clone(), cx));

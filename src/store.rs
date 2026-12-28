@@ -1,8 +1,8 @@
 //! What the app remembers: the realms in `realms.toml`, and its own notes about them.
 
 use std::collections::BTreeSet;
-use std::path::Path;
-use std::{fs, io};
+use std::path::{Path, PathBuf};
+use std::{env, fs, io};
 
 use serde::{Deserialize, Serialize};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
@@ -10,9 +10,50 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 use crate::realm::{self, Realm};
 
 const CONFIG: &str = "realms.toml";
-/// Holds the state and the downloaded icons.
-pub const FOLDER: &str = ".hearthstoned";
-pub const STATE: &str = ".hearthstoned/state.toml";
+pub const STATE: &str = "state.toml";
+
+/// Holds the realms and the state.
+pub fn config_dir() -> PathBuf {
+    if cfg!(windows) {
+        user_dir("APPDATA", "AppData/Roaming")
+    } else {
+        user_dir("XDG_CONFIG_HOME", ".config")
+    }
+}
+
+/// Holds the downloaded icons.
+pub fn cache_dir() -> PathBuf {
+    if cfg!(windows) {
+        user_dir("LOCALAPPDATA", "AppData/Local")
+    } else {
+        user_dir("XDG_CACHE_HOME", ".cache")
+    }
+}
+
+/// This app's folder in the one that `var` names, or else in `fallback` in the home folder.
+fn user_dir(var: &str, fallback: &str) -> PathBuf {
+    env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::home_dir().map(|home| home.join(fallback)))
+        .unwrap_or_default()
+        .join("hearthstoned")
+}
+
+/// Copies what older versions kept in the game folder, unless `dir` has its own.
+pub fn import(game: &Path, dir: &Path) -> io::Result<()> {
+    for (old, new) in [(CONFIG, CONFIG), (".hearthstoned/state.toml", STATE)] {
+        let new = dir.join(new);
+        if new.try_exists()? {
+            continue;
+        }
+        match fs::read(game.join(old)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            contents => replace(&new, contents?)?,
+        }
+    }
+    Ok(())
+}
 
 /// Whether to look for servers.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -27,6 +68,8 @@ pub enum Scan {
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct State {
+    /// The folder of the game; `None` until the user has chosen it.
+    pub game: Option<PathBuf>,
     /// `None` until the user has said whether to scan.
     pub scan: Option<Scan>,
     /// The addresses to scan, as the user wrote them; empty for this computer's network.
@@ -36,7 +79,7 @@ pub struct State {
 }
 
 impl State {
-    /// `dir` is the folder of the game, here and below.
+    /// `dir` is the app's own folder, here and below.
     pub fn load(dir: &Path) -> Self {
         fs::read_to_string(dir.join(STATE))
             .ok()

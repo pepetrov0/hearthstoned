@@ -27,20 +27,30 @@ Hearthstoned saves you from editing `realmlist.wtf` by hand. Pick a realm from t
 
 ## Installation
 
-1. Download the file for your system from the releases page:
-   - Windows: `hearthstoned-windows-x86_64.zip`, then extract it
-   - Linux: `hearthstoned-linux-x86_64.tar.gz`, then extract it
-2. Put the program in your game folder, next to `Wow.exe`.
-3. Run it.
+**Linux**: run the [install script](install.sh). It installs the latest release into `/usr/local`, with a launcher entry and icon, and asks for your password if it needs root. Run it again to update.
 
-On Linux, the first run from the game folder adds a launcher entry and icon to `~/.local/share` (`applications/hearthstoned.desktop` and `icons/hicolor/scalable/apps/hearthstoned.svg`). Delete those two files if you remove the app.
+```sh
+curl -fsSL https://raw.githubusercontent.com/pepetrov0/hearthstoned/main/install.sh | sh
+```
 
-Windows may warn about the download because it is not signed: choose **More info**, then **Run anyway**.
+To install without root, use `| PREFIX="$HOME/.local" sh` instead, if `~/.local/bin` is on your `PATH`. To install by hand, download `hearthstoned-linux-x86_64.tar.gz` from the releases page and extract it into either folder.
 
-To build it yourself, you need a recent stable [Rust toolchain](https://rustup.rs) and, on Linux, the development packages for Wayland, X11 and fontconfig. Run `cargo build --release`; the program is in `target/release`.
+To uninstall, delete `bin/hearthstoned`, `share/applications/hearthstoned.desktop` and `share/icons/hicolor/scalable/apps/hearthstoned.svg` from that folder.
 
-> [!IMPORTANT]
-> The program looks for the game and keeps its files in the folder that contains the executable, not in the current working directory.
+**Windows**: download `hearthstoned-windows-x86_64.zip` from the releases page, extract it and put `hearthstoned.exe` wherever you like. Windows may warn about the download because it is not signed: choose **More info**, then **Run anyway**.
+
+On first launch, choose your World of Warcraft folder, the one with `Wow.exe`. You can change it in **Settings**.
+
+> [!NOTE]
+> On Linux, the folder dialog needs `xdg-desktop-portal` and a backend for your desktop. Without them, put `game = "/path/to/wow"` in `~/.config/hearthstoned/state.toml`.
+
+### Upgrading from an older version
+
+Older versions lived in the game folder. When you choose that folder on first launch, your realms and settings are copied from it. You can then delete the old program, `realms.toml` and `.hearthstoned` there. On Linux, also delete `~/.local/share/applications/hearthstoned.desktop` before you install, if it is there, or the launcher keeps starting the old version.
+
+### Building
+
+You need a recent stable [Rust toolchain](https://rustup.rs) and, on Linux, the development packages for Wayland, X11 and fontconfig. Run `cargo build --release`; the program is in `target/release`.
 
 ## Usage
 
@@ -54,6 +64,7 @@ Run `hearthstoned`, choose a realm, then start the game as you normally do. Hear
 | Realm list | `S`           | Open the settings              |
 | Realm list | `Esc`         | Quit                           |
 | Settings   | `↑` / `↓`     | Turn the scan off or on        |
+| Settings   | `Ctrl+O`      | Choose the game folder         |
 | Settings   | `Enter`       | Save                           |
 | Settings   | `Esc`         | Close                          |
 | Form       | `Tab`, `Shift+Tab`, `↑`, `↓` | Move between fields          |
@@ -65,7 +76,9 @@ The client's `Data/<locale>/realmlist.wtf` files are updated if they exist (TBC 
 
 ## Configuration
 
-Realms are stored in `realms.toml` beside the executable. The file is created when you add your first realm or when one is found on your network.
+The app keeps its files in `~/.config/hearthstoned` on Linux (or `$XDG_CONFIG_HOME/hearthstoned`) and `%APPDATA%\hearthstoned` on Windows.
+
+Realms are stored in `realms.toml`. The file is created when you add your first realm or when one is found on your network.
 
 ```toml
 [[realm]]
@@ -81,7 +94,9 @@ lan = true # optional, shows the LAN icon
 
 The `host` is an IP address or hostname, with an optional port. The status check uses port `3724` if you leave it out.
 
-The `.hearthstoned` folder holds cached icons and the app's notes, such as which realms you removed so that the LAN scan does not add them again. Delete a cached icon to download it again. An empty file there marks a website without a usable icon, which is tried again after 7 days.
+`state.toml` holds the game folder, the scan settings and the realms you removed, so that the LAN scan does not add them again.
+
+Downloaded icons are cached in `~/.cache/hearthstoned` on Linux (or `$XDG_CACHE_HOME/hearthstoned`) and `%LOCALAPPDATA%\hearthstoned` on Windows. Delete a cached icon to download it again. An empty file there marks a website without a usable icon, which is tried again after 7 days.
 
 ## Network activity
 
@@ -108,7 +123,7 @@ cargo test   # run the tests
 
 To publish a release, push a version tag such as `v0.1.0`.
 
-With `cargo run`, the app's folder is `target/debug`, so put test files such as `realms.toml` there.
+`cargo run` uses your real settings. On Linux, `XDG_CONFIG_HOME=$PWD/target/config cargo run` keeps them apart.
 
 | File           | Contents                                          |
 | -------------- | ------------------------------------------------- |
@@ -117,4 +132,3 @@ With `cargo run`, the app's folder is `target/debug`, so put test files such as 
 | `src/realm.rs` | Config parsing, LAN scan, status checks, realmlist |
 | `src/store.rs` | Saving `realms.toml` and the app's state          |
 | `src/icon.rs`  | Icon download and cache                           |
-| `src/launcher.rs` | Linux launcher entry and icon                  |
