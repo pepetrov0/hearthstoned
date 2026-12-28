@@ -9,10 +9,8 @@ use std::{fs, io, thread};
 
 use serde::Deserialize;
 
-use crate::store;
-
 /// Port of the WoW login server.
-const AUTH_PORT: u16 = 3724;
+pub const AUTH_PORT: u16 = 3724;
 
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -258,7 +256,8 @@ fn realmlist_host(line: &str) -> Option<&str> {
 
 /// The host the client in `dir` points at now.
 pub fn read_realmlist(dir: &Path) -> Option<String> {
-    let text = fs::read_to_string(realmlist_files(dir).ok()?.first()?).ok()?;
+    let bytes = fs::read(realmlist_files(dir).ok()?.first()?).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
     // The client runs the file from top to bottom, so the last one counts.
     let host = text.lines().filter_map(realmlist_host).next_back()?;
     (!host.is_empty()).then(|| host.to_owned())
@@ -267,13 +266,18 @@ pub fn read_realmlist(dir: &Path) -> Option<String> {
 /// Points the client in `dir` at `host`.
 pub fn write_realmlist(dir: &Path, host: &str) -> io::Result<()> {
     for file in realmlist_files(dir)? {
-        let old = store::read_or_empty(&file)?;
-        let mut new = format!("set realmlist {host}\r\n");
-        // Keep other settings, such as `set patchlist`.
-        for line in old.lines() {
-            if realmlist_host(line).is_none() {
-                new.push_str(line);
-                new.push_str("\r\n");
+        let old = match fs::read(&file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            result => result?,
+        };
+        let mut new = format!("set realmlist {host}\r\n").into_bytes();
+        // Keep other settings, such as `set patchlist`, as bytes: not every file is UTF-8.
+        for line in old.split_inclusive(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if realmlist_host(&String::from_utf8_lossy(line)).is_none() {
+                new.extend_from_slice(line);
+                new.extend_from_slice(b"\r\n");
             }
         }
         fs::write(&file, new)
@@ -392,6 +396,15 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
             "set realmlist two\r\nset patchlist p\r\n"
+        );
+
+        // Older clients' files can hold text in another encoding, which is kept as it is.
+        fs::write(&file, b"# \xf1\xe5\r\nset realmlist old\r\n").unwrap();
+        assert_eq!(read_realmlist(&dir).as_deref(), Some("old"));
+        write_realmlist(&dir, "new").unwrap();
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            b"set realmlist new\r\n# \xf1\xe5\r\n"
         );
         fs::remove_dir_all(&dir).unwrap();
 
