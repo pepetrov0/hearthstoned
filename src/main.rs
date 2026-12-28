@@ -2,17 +2,19 @@
 
 mod form;
 mod icon;
+#[cfg(target_os = "linux")]
+mod launcher;
 mod realm;
 mod store;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     Animation, AnimationExt, App, Bounds, Context, Decorations, Div, FocusHandle, FontWeight,
-    Image, KeyDownEvent, MouseButton, ScrollHandle, Stateful, TitlebarOptions, Window,
+    Image, ImageFormat, KeyDownEvent, MouseButton, ScrollHandle, Stateful, TitlebarOptions, Window,
     WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
 use realm::Realm;
@@ -250,6 +252,7 @@ const MUTED: u32 = 0x858d99;
 const GLOW: u32 = 0x55b7e6;
 const ERROR: u32 = 0xf07f72;
 const ONLINE: u32 = 0x6cc98a;
+const CLOSE: u32 = 0xc42b1c;
 
 const MONO: &str = if cfg!(windows) {
     "Consolas"
@@ -257,9 +260,14 @@ const MONO: &str = if cfg!(windows) {
     "Noto Sans Mono"
 };
 
+static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    let svg = include_bytes!("../assets/logo.svg").to_vec();
+    Arc::new(Image::from_bytes(ImageFormat::Svg, svg))
+});
+
 /// Some Linux compositors (GNOME) draw no window frame, so we draw the title bar ourselves.
 fn titlebar(window: &Window) -> Div {
-    let button = |id: &'static str, label: &'static str| -> Stateful<Div> {
+    let button = |id: &'static str, label: &'static str, hover: u32| -> Stateful<Div> {
         div()
             .id(id)
             .w(px(40.))
@@ -269,7 +277,7 @@ fn titlebar(window: &Window) -> Div {
             .justify_center()
             .text_color(rgb(MUTED))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(LINE)).text_color(rgb(TEXT)))
+            .hover(move |s| s.bg(rgb(hover)).text_color(rgb(TEXT)))
             .child(label)
     };
     let controls = window.window_controls();
@@ -287,18 +295,20 @@ fn titlebar(window: &Window) -> Div {
                 .h_full()
                 .flex()
                 .items_center()
+                .gap_2()
                 .px_3()
                 .text_sm()
+                .child(img(LOGO.clone()).size(px(18.)))
                 .child("Hearthstoned")
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()),
         )
         .when(controls.minimize, |d| {
-            d.child(button("minimize", "–").on_click(|_, window, _| window.minimize_window()))
+            d.child(button("minimize", "–", LINE).on_click(|_, window, _| window.minimize_window()))
         })
         .when(controls.maximize, |d| {
-            d.child(button("maximize", "□").on_click(|_, window, _| window.zoom_window()))
+            d.child(button("maximize", "□", LINE).on_click(|_, window, _| window.zoom_window()))
         })
-        .child(button("close", "✕").on_click(|_, _, cx| cx.quit()))
+        .child(button("close", "✕", CLOSE).on_click(|_, _, cx| cx.quit()))
 }
 
 fn tile() -> Div {
@@ -571,6 +581,8 @@ fn main() {
                 title: Some("Hearthstoned".into()),
                 ..Default::default()
             }),
+            // Matches the window to its launcher entry and icon on Linux.
+            app_id: Some("hearthstoned".into()),
             ..Default::default()
         };
         // Everything is looked up beside the executable, not in the working directory.
@@ -578,6 +590,8 @@ fn main() {
             .ok()
             .and_then(|p| p.parent().map(PathBuf::from))
             .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        launcher::register(&dir);
         cx.open_window(options, |window, cx| {
             let picker = cx.new(|cx| {
                 let mut picker = Picker::new(dir, cx);
