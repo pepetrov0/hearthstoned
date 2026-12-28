@@ -28,6 +28,8 @@ struct Picker {
     dir: PathBuf,
     realms: Vec<Realm>,
     selected: usize,
+    /// The host the game is set to now.
+    current: Option<String>,
     /// Set while a scan runs; true once it has moved on to the wider network.
     scanning: Option<bool>,
     /// Stops the running scan.
@@ -48,6 +50,11 @@ struct Picker {
     scroll: ScrollHandle,
     /// Downloaded icons by realm host.
     icons: HashMap<String, Arc<Image>>,
+}
+
+/// Host names ignore case.
+fn is_current(realm: &Realm, current: Option<&str>) -> bool {
+    current.is_some_and(|host| realm.host.eq_ignore_ascii_case(host))
 }
 
 impl Picker {
@@ -71,13 +78,21 @@ impl Picker {
             Err(e) => (Vec::new(), format!("Cannot load realms.toml: {e}")),
         };
         realm::sort(&mut realms);
+        let current = realm::read_realmlist(&dir);
+        let selected = realms
+            .iter()
+            .position(|r| is_current(r, current.as_deref()))
+            .unwrap_or(0);
+        let scroll = ScrollHandle::new();
+        scroll.scroll_to_item(selected);
 
         Self {
             online: HashMap::new(),
             state: store::State::load(&dir.join(STATE)),
             dir,
             realms,
-            selected: 0,
+            selected,
+            current,
             scanning: None,
             scan_cancel: Arc::default(),
             settings: None,
@@ -86,7 +101,7 @@ impl Picker {
             form: None,
             lan_found: 0,
             focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
+            scroll,
             icons: HashMap::new(),
         }
     }
@@ -297,16 +312,18 @@ impl Picker {
     }
 }
 
-// Slate stone and the blue glow of a hearthstone.
-const GROUND: u32 = 0x121417;
-const SURFACE: u32 = 0x1a1d22;
-const LINE: u32 = 0x2a2f37;
-const TEXT: u32 = 0xe7e9ec;
-const MUTED: u32 = 0x858d99;
-const GLOW: u32 = 0x55b7e6;
-const ERROR: u32 = 0xf07f72;
-const ONLINE: u32 = 0x6cc98a;
+// The facets and the rune of the hearthstone in the logo. TEXT and MUTED stay readable
+// (WCAG AA) on GROUND, SURFACE and LINE.
+const GROUND: u32 = 0x262c38;
+const SURFACE: u32 = 0x333a49;
+const LINE: u32 = 0x495263;
+const TEXT: u32 = 0xf1f4f8;
+const MUTED: u32 = 0xc3cbd7;
+const GLOW: u32 = 0x7ccbf0;
+const ERROR: u32 = 0xffb0a6;
+const ONLINE: u32 = 0x93e0ae;
 const CLOSE: u32 = 0xc42b1c;
+const WHITE: u32 = 0xffffff;
 
 const MONO: &str = if cfg!(windows) {
     "Consolas"
@@ -331,7 +348,7 @@ fn titlebar(window: &Window) -> Div {
             .justify_center()
             .text_color(rgb(MUTED))
             .cursor_pointer()
-            .hover(move |s| s.bg(rgb(hover)).text_color(rgb(TEXT)))
+            .hover(move |s| s.bg(rgb(hover)).text_color(rgb(WHITE)))
             .child(label)
     };
     let controls = window.window_controls();
@@ -341,6 +358,7 @@ fn titlebar(window: &Window) -> Div {
         .flex_shrink_0()
         .items_center()
         .h(px(36.))
+        .bg(rgb(SURFACE))
         .border_b_1()
         .border_color(rgb(LINE))
         .child(
@@ -363,6 +381,53 @@ fn titlebar(window: &Window) -> Div {
             d.child(button("maximize", "□", LINE).on_click(|_, window, _| window.zoom_window()))
         })
         .child(button("close", "✕", CLOSE).on_click(|_, _, cx| cx.quit()))
+}
+
+/// The one button of the app. `focused` marks the one that Enter presses.
+fn button(id: &'static str, label: &'static str, focused: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(|| id.into())
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .h(px(40.))
+        .px_4()
+        .bg(rgb(SURFACE))
+        .border_2()
+        .border_color(rgb(if focused { GLOW } else { LINE }))
+        .cursor_pointer()
+        .hover(|s| s.border_color(rgb(TEXT)))
+        .child(label)
+}
+
+fn title(text: &'static str) -> Div {
+    div()
+        .text_xl()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text)
+}
+
+/// The keys that work on a screen, as (key, action).
+fn key_hints(hints: &[(&'static str, &'static str)]) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_x_4()
+        .text_sm()
+        .text_color(rgb(MUTED))
+        .children(hints.iter().map(|&(key, action)| {
+            div()
+                .flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_color(rgb(TEXT))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(key),
+                )
+                .child(action)
+        }))
 }
 
 fn tile() -> Div {
@@ -423,12 +488,9 @@ fn realm_icon(realm: &Realm, image: Option<&Arc<Image>>) -> Div {
 fn version_label(version: String) -> Div {
     div()
         .flex_shrink_0()
-        .px_1()
-        .border_1()
-        .border_color(rgb(LINE))
-        .font_family(MONO)
-        .text_xs()
-        .text_color(rgb(MUTED))
+        .px(px(6.))
+        .bg(rgb(GROUND))
+        .text_sm()
         .child(version)
 }
 
@@ -437,20 +499,20 @@ fn status(online: Option<bool>) -> Div {
     let (label, color) = match online {
         Some(true) => ("Online", ONLINE),
         Some(false) => ("Offline", ERROR),
-        None => ("Checking", MUTED),
+        None => ("Checking…", MUTED),
     };
-    let square = div().size(px(7.)).border_1().border_color(rgb(color));
+    let dot = div().size(px(9.)).border_2().border_color(rgb(color));
     div()
         .flex()
         .flex_shrink_0()
         .items_center()
-        .gap_1()
-        .text_xs()
+        .gap(px(6.))
+        .text_sm()
         .text_color(rgb(color))
         .child(if online == Some(true) {
-            square.bg(rgb(color))
+            dot.bg(rgb(color))
         } else {
-            square
+            dot
         })
         .child(label)
 }
@@ -475,6 +537,47 @@ fn scan_bar() -> impl IntoElement {
 }
 
 impl Picker {
+    /// The realm the game is set to now, beside the stone that takes you home.
+    fn current_view(&self) -> Div {
+        let host = self.current.as_deref();
+        let realm = self.realms.iter().find(|r| is_current(r, host));
+        // A host that is not in the list stands in for its own name.
+        let name = match (realm, host) {
+            (Some(realm), _) => realm.name.clone(),
+            (None, Some(host)) => host.to_owned(),
+            (None, None) => "No realm yet".into(),
+        };
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_4()
+            .p_4()
+            .bg(rgb(SURFACE))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(img(LOGO.clone()).flex_shrink_0().size(px(72.)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(GLOW))
+                            .child("Your game is set to"),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_2xl()
+                            .font_weight(FontWeight::BOLD)
+                            .child(name),
+                    )
+                    .children(realm.map(|r| host_label(&r.host))),
+            )
+    }
+
     fn row(&self, i: usize, realm: &Realm, cx: &mut Context<Self>) -> Stateful<Div> {
         let selected = i == self.selected;
         let image = self.icons.get(&realm.host);
@@ -484,9 +587,9 @@ impl Picker {
             .flex_shrink_0()
             .items_center()
             .gap_3()
-            .p_2()
+            .p(px(10.))
             .bg(rgb(SURFACE))
-            .border_1()
+            .border_2()
             .border_color(rgb(if selected { GLOW } else { SURFACE }))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(LINE)))
@@ -508,26 +611,21 @@ impl Picker {
                             )
                             .children(realm.version.clone().map(version_label)),
                     )
-                    .child(
-                        div()
-                            .truncate()
-                            .font_family(MONO)
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(realm.host.clone()),
-                    ),
+                    .child(host_label(&realm.host)),
             )
             .child(status(self.online.get(&realm.host).copied()))
             .child(
                 div()
                     .id(("edit", i))
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .h(px(36.))
+                    .px_3()
+                    .text_sm()
                     .border_1()
                     .border_color(rgb(LINE))
-                    .hover(|s| s.border_color(rgb(TEXT)).text_color(rgb(TEXT)))
+                    .hover(|s| s.bg(rgb(GROUND)).border_color(rgb(TEXT)))
                     .child("Edit")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         // Editing must not also pick the realm.
@@ -538,94 +636,114 @@ impl Picker {
             .on_click(cx.listener(move |this, _, _, cx| this.pick(i, cx)))
     }
 
-    fn add_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let selected = self.selected == self.realms.len();
+    fn list_view(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let hint = if self.realms.is_empty() {
+            "No realms yet. Add one with the address your server gave you."
+        } else {
+            "Choose a realm to set it and close. Then start the game."
+        };
+        let rows: Vec<_> = self
+            .realms
+            .iter()
+            .enumerate()
+            .map(|(i, realm)| self.row(i, realm, cx))
+            .collect();
         div()
-            .id("add")
+            .id("list")
             .flex()
-            .flex_shrink_0()
-            .justify_center()
-            .p_3()
-            .border_1()
-            .border_dashed()
-            .border_color(rgb(if selected { GLOW } else { LINE }))
-            .text_color(rgb(MUTED))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(SURFACE)).text_color(rgb(TEXT)))
-            .child("+ Add realm")
-            .on_click(cx.listener(|this, _, _, cx| this.open_form(cx)))
+            .flex_col()
+            .child(self.current_view())
+            .child(div().flex_shrink_0().px_4().pt_3().text_sm().child(hint))
+            .child(
+                div()
+                    .id("realms")
+                    .track_scroll(&self.scroll)
+                    .overflow_y_scroll()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_4()
+                    .py_3()
+                    .children(rows),
+            )
     }
 
-    fn footer(&self, cx: &mut Context<Self>) -> Div {
-        let status = match (self.scanning, self.lan_found) {
-            (Some(false), _) => "Scanning the local network…".into(),
+    /// Always in view, however long the list is.
+    fn actions(&self, cx: &mut Context<Self>) -> Div {
+        let scan = match (self.scanning, self.lan_found) {
+            (Some(false), _) => "Scanning your network…".into(),
             (Some(true), _) => "Scanning the wider network…".into(),
             (None, _) if matches!(self.state.scan, None | Some(Scan::Off)) => {
                 "Network scan is off".into()
             }
-            (None, 0) => "No LAN realms found".into(),
-            (None, 1) => "1 LAN realm found".into(),
-            (None, n) => format!("{n} LAN realms found"),
+            (None, 0) => "No realms found on your network".into(),
+            (None, 1) => "1 realm found on your network".into(),
+            (None, n) => format!("{n} realms found on your network"),
         };
         div()
             .flex()
             .flex_col()
-            .flex_shrink_0()
-            .gap_2()
-            .p_3()
-            .border_t_1()
-            .border_color(rgb(LINE))
-            .text_xs()
+            .gap_3()
             .when(!self.message.is_empty(), |d| {
                 d.child(div().text_color(rgb(ERROR)).child(self.message.clone()))
             })
+            .child(div().text_sm().text_color(rgb(MUTED)).child(scan))
             .when(self.scanning.is_some(), |d| d.child(scan_bar()))
             .child(
                 div()
                     .flex()
                     .justify_between()
-                    .text_color(rgb(MUTED))
-                    .child(status)
-                    .when(
-                        self.state.scan.is_some() && self.form.is_none() && self.settings.is_none(),
-                        |d| {
-                            d.child(
-                                div()
-                                    .id("settings")
-                                    .cursor_pointer()
-                                    .hover(|s| s.text_color(rgb(TEXT)))
-                                    .child("Settings")
-                                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
-                            )
-                        },
+                    .child(
+                        button("add", "Add realm", self.selected == self.realms.len())
+                            .on_click(cx.listener(|this, _, _, cx| this.open_form(cx))),
+                    )
+                    .child(
+                        button("settings", "Settings", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
                     ),
             )
     }
 }
 
+fn host_label(host: &str) -> Div {
+    div()
+        .truncate()
+        .font_family(MONO)
+        .text_sm()
+        .text_color(rgb(MUTED))
+        .child(host.to_owned())
+}
+
 impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match &self.form {
-            _ if self.state.scan.is_none() => self.consent_view(cx),
-            Some(form) => self.form_view(form, cx),
-            None if self.settings.is_some() => self.settings_view(cx),
+        let mut actions = None;
+        let (content, hints): (_, &[_]) = match &self.form {
+            _ if self.state.scan.is_none() => (
+                self.consent_view(cx),
+                &[("← →", "Move"), ("Enter", "Choose"), ("Esc", "Quit")],
+            ),
+            Some(form) => (
+                self.form_view(form, cx),
+                &[("Tab", "Next field"), ("Enter", "Save"), ("Esc", "Cancel")],
+            ),
+            None if self.settings.is_some() => (
+                self.settings_view(cx),
+                &[("↑ ↓", "Move"), ("Enter", "Choose"), ("Esc", "Back")],
+            ),
             None => {
-                let rows: Vec<_> = self
-                    .realms
-                    .iter()
-                    .enumerate()
-                    .map(|(i, realm)| self.row(i, realm, cx))
-                    .collect();
-                div()
-                    .id("realms")
-                    .track_scroll(&self.scroll)
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_3()
-                    .children(rows)
-                    .child(self.add_row(cx))
+                actions = Some(self.actions(cx));
+                (
+                    self.list_view(cx),
+                    &[
+                        ("↑ ↓", "Move"),
+                        ("Enter", "Choose"),
+                        ("E", "Edit"),
+                        ("S", "Settings"),
+                        ("Esc", "Quit"),
+                    ],
+                )
             }
         };
 
@@ -643,7 +761,18 @@ impl Render for Picker {
             )
             .child(content.flex_1().min_h_0())
             .child(self.text_input(cx))
-            .child(self.footer(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .gap_3()
+                    .p_4()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .children(actions)
+                    .child(key_hints(hints)),
+            )
     }
 }
 
@@ -653,13 +782,14 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(420.), px(480.)),
+                size(px(480.), px(640.)),
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Hearthstoned".into()),
                 ..Default::default()
             }),
+            window_min_size: Some(size(px(400.), px(560.))),
             // Matches the window to its launcher entry and icon on Linux.
             app_id: Some("hearthstoned".into()),
             ..Default::default()

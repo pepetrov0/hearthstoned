@@ -175,9 +175,9 @@ pub fn scan_lan(wide: bool, cancel: &AtomicBool) -> io::Result<Vec<Realm>> {
     }))
 }
 
-/// Points the client in `dir` at `host`.
-pub fn write_realmlist(dir: &Path, host: &str) -> io::Result<()> {
-    // TBC and WotLK keep one realmlist per locale, vanilla keeps it beside Wow.exe.
+/// The client's realmlist files. TBC and WotLK keep one per locale, vanilla keeps it
+/// beside Wow.exe.
+fn realmlist_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files: Vec<PathBuf> = match fs::read_dir(dir.join("Data")) {
         Ok(entries) => entries
             .flatten()
@@ -190,8 +190,28 @@ pub fn write_realmlist(dir: &Path, host: &str) -> io::Result<()> {
     if files.is_empty() {
         files.push(dir.join("realmlist.wtf"));
     }
+    Ok(files)
+}
 
-    for file in files {
+/// The host in a `set realmlist` line, empty if it names none; `None` for other lines.
+fn realmlist_host(line: &str) -> Option<&str> {
+    let mut words = line.split_whitespace();
+    let is_realmlist = words.next()?.eq_ignore_ascii_case("set")
+        && words.next()?.eq_ignore_ascii_case("realmlist");
+    is_realmlist.then(|| words.next().unwrap_or_default().trim_matches('"'))
+}
+
+/// The host the client in `dir` points at now.
+pub fn read_realmlist(dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(realmlist_files(dir).ok()?.first()?).ok()?;
+    // The client runs the file from top to bottom, so the last one counts.
+    let host = text.lines().filter_map(realmlist_host).next_back()?;
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+/// Points the client in `dir` at `host`.
+pub fn write_realmlist(dir: &Path, host: &str) -> io::Result<()> {
+    for file in realmlist_files(dir)? {
         let old = match fs::read_to_string(&file) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -200,10 +220,7 @@ pub fn write_realmlist(dir: &Path, host: &str) -> io::Result<()> {
         let mut new = format!("set realmlist {host}\r\n");
         // Keep other settings, such as `set patchlist`.
         for line in old.lines() {
-            let mut words = line.split_whitespace().map(str::to_ascii_lowercase);
-            let is_realmlist = words.next().as_deref() == Some("set")
-                && words.next().as_deref() == Some("realmlist");
-            if !is_realmlist {
+            if realmlist_host(line).is_none() {
                 new.push_str(line);
                 new.push_str("\r\n");
             }
@@ -279,7 +296,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
+        assert_eq!(read_realmlist(&dir), None);
         write_realmlist(&dir, "one").unwrap();
+        assert_eq!(read_realmlist(&dir).as_deref(), Some("one"));
         assert_eq!(
             fs::read_to_string(dir.join("realmlist.wtf")).unwrap(),
             "set realmlist one\r\n"
@@ -289,6 +308,7 @@ mod tests {
         fs::create_dir_all(&locale).unwrap();
         let file = locale.join("realmlist.wtf");
         fs::write(&file, "SET realmList old\r\nset patchlist p\r\n").unwrap();
+        assert_eq!(read_realmlist(&dir).as_deref(), Some("old"));
         write_realmlist(&dir, "two").unwrap();
         assert_eq!(
             fs::read_to_string(&file).unwrap(),

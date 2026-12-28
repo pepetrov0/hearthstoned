@@ -20,6 +20,7 @@ Hearthstoned saves you from editing `realmlist.wtf` by hand. Pick a realm from t
 
 - **One-click switching**: updates `realmlist.wtf` and keeps your other settings, such as `set patchlist`
 - **LAN discovery**: if you allow it, finds servers on your local network and adds them to the list
+- **Current realm**: shows which realm your game is set to
 - **Online status**: shows which realms accept connections
 - **Realm management**: add, edit and remove realms in the app, or edit `realms.toml` yourself
 - **Realm icons**: uses the favicon of the server's website when there is one
@@ -55,7 +56,7 @@ Run `hearthstoned`, choose a realm, then start the game as you normally do. Hear
 | Realm list | `Esc`         | Quit                           |
 | Settings   | `↑` / `↓`, `Enter` | Choose how far to scan    |
 | Settings   | `Esc`         | Close                          |
-| Form       | `Tab`, `↑`, `↓` | Move between fields          |
+| Form       | `Tab`, `Shift+Tab`, `↑`, `↓` | Move between fields          |
 | Form       | `Enter`       | Go to the address, or save     |
 | Form       | `Ctrl+Delete` | Remove the realm being edited  |
 | Form       | `Esc`         | Cancel                         |
@@ -99,7 +100,7 @@ On start, Hearthstoned:
 > [!WARNING]
 > The LAN scan is a port scan. On a work, school or public network, this may be against the rules or trigger security alerts.
 
-Nothing is scanned until you answer **Yes** to the question on first launch. **No** sets the scan to **Off**.
+Nothing is scanned until you choose **Scan** on first launch. **Don’t scan** sets the scan to **Off**.
 
 ## Development
 

@@ -3,17 +3,16 @@
 use std::ops::Range;
 
 use gpui::{
-    Bounds, Context, Div, ElementInputHandler, EntityInputHandler, FontWeight, IntoElement,
-    KeyDownEvent, Pixels, Point, Stateful, Styled, UTF16Selection, Window, canvas, div, prelude::*,
-    px, rgb,
+    Bounds, Context, Div, ElementInputHandler, EntityInputHandler, IntoElement, KeyDownEvent,
+    Pixels, Point, Stateful, Styled, UTF16Selection, Window, canvas, div, prelude::*, px, rgb,
 };
 
-use crate::{CONFIG, ERROR, GLOW, GROUND, LINE, MUTED, Picker, SURFACE, TEXT, store};
+use crate::{CONFIG, ERROR, GLOW, GROUND, LINE, Picker, SURFACE, button, store, title};
 
 const LABELS: [&str; 3] = [
     "Name",
-    "Address (IP or hostname)",
-    "Client version (optional)",
+    "Address, such as logon.example.com or 192.168.1.20",
+    "Client version, such as 3.3.5a (optional)",
 ];
 
 #[derive(Default)]
@@ -26,6 +25,8 @@ pub struct Form {
     /// Text an input method is still composing, shown after the field's value.
     composing: String,
     error: String,
+    /// The Remove button was clicked once and now asks to confirm.
+    confirm_remove: bool,
 }
 
 impl Form {
@@ -127,6 +128,7 @@ impl Picker {
         let key = &event.keystroke;
         match key.key.as_str() {
             "escape" => self.close_form(cx),
+            "tab" if key.modifiers.shift => form.focus(form.field.checked_sub(1).unwrap_or(2)),
             "up" => form.focus((form.field + LABELS.len() - 1) % LABELS.len()),
             "tab" | "down" => form.focus((form.field + 1) % LABELS.len()),
             "enter" if form.field == 0 => form.focus(1),
@@ -166,22 +168,22 @@ impl Picker {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_xs().text_color(rgb(MUTED)).child(LABELS[i]))
+                .child(div().text_sm().child(LABELS[i]))
                 .child(
                     div()
                         .id(i)
                         .flex()
                         .items_center()
-                        .h(px(36.))
-                        .px_2()
+                        .h(px(44.))
+                        .px_3()
                         .overflow_hidden()
                         .bg(rgb(SURFACE))
-                        .border_1()
+                        .border_2()
                         .border_color(rgb(if active { GLOW } else { LINE }))
                         .cursor_text()
                         .child(format!("{}{composing}", form.values[i]))
                         .when(active, |d| {
-                            d.child(div().w(px(1.)).h(px(18.)).bg(rgb(GLOW)))
+                            d.child(div().flex_shrink_0().w(px(2.)).h(px(20.)).bg(rgb(GLOW)))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(form) = &mut this.form {
@@ -192,21 +194,15 @@ impl Picker {
                 )
         };
         let editing = form.editing.is_some();
-        let (title, save) = if editing {
-            ("Edit realm", "Save")
+        let (heading, save) = if editing {
+            ("Edit realm", "Save changes")
         } else {
             ("Add realm", "Add realm")
         };
-        let button = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .px_3()
-                .py_2()
-                .border_1()
-                .border_color(rgb(LINE))
-                .cursor_pointer()
-                .hover(|s| s.border_color(rgb(TEXT)))
-                .child(label)
+        let remove = if form.confirm_remove {
+            "Confirm removal"
+        } else {
+            "Remove"
         };
 
         div()
@@ -214,39 +210,41 @@ impl Picker {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_3()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .gap_4()
+            .p_4()
+            .child(title(heading))
             .child(field(0, cx))
             .child(field(1, cx))
             .child(field(2, cx))
             .when(!form.error.is_empty(), |d| {
-                d.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(ERROR))
-                        .child(form.error.clone()),
-                )
+                d.child(div().text_color(rgb(ERROR)).child(form.error.clone()))
             })
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
-                        button("save", save)
+                        button("save", save, true)
                             .bg(rgb(GLOW))
                             .text_color(rgb(GROUND))
                             .on_click(cx.listener(|this, _, _, cx| this.save_form(cx))),
                     )
                     .child(
-                        button("cancel", "Cancel")
+                        button("cancel", "Cancel", false)
                             .on_click(cx.listener(|this, _, _, cx| this.close_form(cx))),
                     )
                     .when(editing, |d| {
                         d.child(div().flex_1()).child(
-                            button("remove", "Remove")
+                            button("remove", remove, false)
                                 .text_color(rgb(ERROR))
-                                .on_click(cx.listener(|this, _, _, cx| this.remove_realm(cx))),
+                                .on_click(cx.listener(|this, _, _, cx| match &mut this.form {
+                                    Some(form) if !form.confirm_remove => {
+                                        form.confirm_remove = true;
+                                        cx.notify();
+                                    }
+                                    _ => this.remove_realm(cx),
+                                })),
                         )
                     }),
             )
@@ -365,7 +363,7 @@ mod tests {
         // With no realms the "add" row is already selected.
         cx.simulate_keystrokes("enter");
         cx.simulate_input("Homex");
-        cx.simulate_keystrokes("backspace tab");
+        cx.simulate_keystrokes("backspace tab tab shift-tab");
         cx.simulate_input("127.0.0.1:1");
         cx.simulate_keystrokes("enter");
 
@@ -383,7 +381,14 @@ mod tests {
         cx.simulate_input("2");
         cx.simulate_keystrokes("enter enter");
         picker.read_with(cx, |picker, _| assert_eq!(picker.realms[0].name, "Home2"));
-        cx.simulate_keystrokes("e ctrl-delete");
+
+        // The Remove button asks first; Ctrl+Delete does not.
+        cx.simulate_keystrokes("e");
+        cx.run_until_parked();
+        let remove = cx.debug_bounds("remove").unwrap().center();
+        cx.simulate_click(remove, gpui::Modifiers::default());
+        picker.read_with(cx, |picker, _| assert_eq!(picker.realms.len(), 1));
+        cx.simulate_keystrokes("ctrl-delete");
         picker.read_with(cx, |picker, _| {
             assert!(picker.realms.is_empty());
             assert!(picker.state.hidden.contains("127.0.0.1:1"));

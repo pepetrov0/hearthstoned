@@ -1,9 +1,9 @@
 //! The settings screen, and the first-launch question about scanning.
 
-use gpui::{Context, Div, FontWeight, KeyDownEvent, Stateful, div, prelude::*, rgb};
+use gpui::{Context, Div, KeyDownEvent, Stateful, div, prelude::*, px, rgb};
 
 use crate::realm::Scan;
-use crate::{GLOW, LINE, MUTED, Picker, SURFACE, TEXT};
+use crate::{GLOW, LINE, MUTED, Picker, SURFACE, button, title};
 
 const CHOICES: [(Scan, &str, &str); 3] = [
     (Scan::Off, "Off", "Do not look for servers."),
@@ -58,16 +58,8 @@ impl Picker {
     }
 
     pub fn consent_view(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let button = |yes: bool, label: &'static str| {
-            div()
-                .id(label)
-                .px_4()
-                .py_2()
-                .border_1()
-                .border_color(rgb(if self.consent_yes == yes { GLOW } else { LINE }))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(LINE)))
-                .child(label)
+        let answer = |yes: bool, label: &'static str| {
+            button(label, label, self.consent_yes == yes)
                 .on_click(cx.listener(move |this, _, _, cx| this.answer(yes, cx)))
         };
 
@@ -76,21 +68,16 @@ impl Picker {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_3()
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Scan your network for servers?"),
-            )
-            .child(div().text_sm().child(
+            .gap_4()
+            .p_4()
+            .child(title("Scan your network for servers?"))
+            .child(div().child(
                 "Hearthstoned can look for servers by trying port 3724 on the 254 addresses \
                  around yours, each time it starts. On a work, school or public network this \
                  may be against the rules.",
             ))
             .child(
                 div()
-                    .text_xs()
                     .text_color(rgb(MUTED))
                     .child("You can change this later in Settings."),
             )
@@ -98,8 +85,8 @@ impl Picker {
                 div()
                     .flex()
                     .gap_2()
-                    .child(button(true, "Yes"))
-                    .child(button(false, "No")),
+                    .child(answer(true, "Scan"))
+                    .child(answer(false, "Don’t scan")),
             )
     }
 
@@ -122,15 +109,38 @@ impl Picker {
             let highlighted = self.settings == Some(i);
             div()
                 .id(i)
-                .p_2()
+                .flex()
+                .flex_shrink_0()
+                .gap_3()
+                .p_3()
                 .bg(rgb(SURFACE))
-                .border_1()
+                .border_2()
                 .border_color(rgb(if highlighted { GLOW } else { SURFACE }))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(LINE)))
                 // A mark as well as the highlight, to show which one is in force.
-                .child(format!("{} {label}", if current { "●" } else { "○" }))
-                .child(div().text_xs().text_color(rgb(MUTED)).child(note))
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .mt(px(3.))
+                        .size(px(18.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(rgb(if current { GLOW } else { MUTED }))
+                        .when(current, |d| {
+                            d.child(div().size(px(8.)).rounded_full().bg(rgb(GLOW)))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(label)
+                        .child(div().text_sm().text_color(rgb(MUTED)).child(note)),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| this.choose_scan(i, cx)))
         });
 
@@ -139,26 +149,25 @@ impl Picker {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_1()
-            .p_3()
+            .gap_2()
+            .p_4()
+            .child(title("Network scan"))
             .child(
                 div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Network scan"),
+                    .pb_2()
+                    .child("How far to look for servers each time Hearthstoned starts."),
             )
             .children(choices)
             .child(
                 div()
-                    .id("back")
-                    .p_2()
-                    .text_color(rgb(MUTED))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(rgb(TEXT)))
-                    .child("Back")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings = None;
-                        cx.notify();
-                    })),
+                    .flex()
+                    .pt_2()
+                    .child(button("back", "Back", false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.settings = None;
+                            cx.notify();
+                        },
+                    ))),
             )
     }
 }
@@ -186,7 +195,7 @@ mod tests {
             assert!(picker.scanning.is_none());
         });
 
-        // "No" is highlighted to begin with.
+        // "Don't scan" is highlighted to begin with.
         cx.simulate_keystrokes("enter");
         picker.read_with(cx, |picker, _| assert!(picker.scanning.is_none()));
         let state = crate::store::State::load(&dir.join(crate::STATE));
