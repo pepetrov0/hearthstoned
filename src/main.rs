@@ -30,12 +30,11 @@ struct Picker {
     selected: usize,
     /// The host the game is set to now.
     current: Option<String>,
-    /// Set while a scan runs; true once it has moved on to the wider network.
-    scanning: Option<bool>,
+    scanning: bool,
     /// Stops the running scan.
     scan_cancel: Arc<AtomicBool>,
-    /// The highlighted choice, while the settings are open.
-    settings: Option<usize>,
+    /// The settings, while they are open.
+    settings: Option<settings::Settings>,
     /// Whether "Yes" is highlighted when asking to scan.
     consent_yes: bool,
     message: String,
@@ -93,7 +92,7 @@ impl Picker {
             realms,
             selected,
             current,
-            scanning: None,
+            scanning: false,
             scan_cancel: Arc::default(),
             settings: None,
             consent_yes: false,
@@ -118,49 +117,60 @@ impl Picker {
         self.start_scan(cx);
     }
 
+    /// The addresses to scan, as text.
+    fn scan_ranges(&self) -> Result<String, String> {
+        if self.state.scan_ranges.is_empty() {
+            realm::own_ranges().map_err(|e| e.to_string())
+        } else {
+            Ok(self.state.scan_ranges.clone())
+        }
+    }
+
     /// Replaces any running scan with one that follows the current setting.
     fn start_scan(&mut self, cx: &mut Context<Self>) {
         self.scan_cancel.store(true, Ordering::Relaxed);
         self.scan_cancel = Arc::default();
-        self.scanning = None;
+        self.scanning = false;
         self.lan_found = 0;
-        // The nearby addresses go first, so their realms show up without waiting for the rest.
-        let passes: &[bool] = match self.state.scan {
-            None | Some(Scan::Off) => return,
-            Some(Scan::Local) => &[false],
-            Some(Scan::Wide) => &[false, true],
+        if self.state.scan != Some(Scan::On) {
+            return;
+        }
+        let targets = match self.scan_ranges().and_then(|r| realm::targets(&r)) {
+            Ok(targets) => targets,
+            Err(e) => {
+                self.message = format!("Network scan failed: {e}");
+                return;
+            }
         };
-        self.scanning = Some(false);
+        self.scanning = true;
         let cancel = self.scan_cancel.clone();
         cx.spawn(async move |this, cx| {
-            for &wide in passes {
-                let flag = cancel.clone();
+            // In parts, so that realms show up while a large scan still runs.
+            for part in targets.chunks(1024) {
+                let (part, flag) = (part.to_vec(), cancel.clone());
                 let found = cx
                     .background_executor()
-                    .spawn(async move { realm::scan_lan(wide, &flag) })
+                    .spawn(async move { realm::scan_lan(part, &flag) })
                     .await;
                 // Fails only if the window is already gone.
                 let more = this.update(cx, |this, cx| {
-                    if cancel.load(Ordering::Relaxed) {
-                        return false;
+                    let running = !cancel.load(Ordering::Relaxed);
+                    if running {
+                        this.add_found(found);
+                        cx.notify();
                     }
-                    cx.notify();
-                    match found {
-                        Ok(found) => {
-                            this.add_found(found);
-                            this.scanning = passes.last().filter(|&&last| last != wide).copied();
-                        }
-                        Err(e) => {
-                            this.message = format!("LAN scan failed: {e}");
-                            this.scanning = None;
-                        }
-                    }
-                    this.scanning.is_some()
+                    running
                 });
                 if !more.unwrap_or(false) {
-                    break;
+                    return;
                 }
             }
+            let _ = this.update(cx, |this, cx| {
+                if !cancel.load(Ordering::Relaxed) {
+                    this.scanning = false;
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -673,14 +683,13 @@ impl Picker {
     /// Always in view, however long the list is.
     fn actions(&self, cx: &mut Context<Self>) -> Div {
         let scan = match (self.scanning, self.lan_found) {
-            (Some(false), _) => "Scanning your network…".into(),
-            (Some(true), _) => "Scanning the wider network…".into(),
-            (None, _) if matches!(self.state.scan, None | Some(Scan::Off)) => {
+            (true, _) => "Scanning your network…".into(),
+            (false, _) if matches!(self.state.scan, None | Some(Scan::Off)) => {
                 "Network scan is off".into()
             }
-            (None, 0) => "No realms found on your network".into(),
-            (None, 1) => "1 realm found on your network".into(),
-            (None, n) => format!("{n} realms found on your network"),
+            (false, 0) => "No realms found on your network".into(),
+            (false, 1) => "1 realm found on your network".into(),
+            (false, n) => format!("{n} realms found on your network"),
         };
         div()
             .flex()
@@ -690,7 +699,7 @@ impl Picker {
                 d.child(div().text_color(rgb(ERROR)).child(self.message.clone()))
             })
             .child(div().text_sm().text_color(rgb(MUTED)).child(scan))
-            .when(self.scanning.is_some(), |d| d.child(scan_bar()))
+            .when(self.scanning, |d| d.child(scan_bar()))
             .child(
                 div()
                     .flex()
@@ -719,20 +728,20 @@ fn host_label(host: &str) -> Div {
 impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut actions = None;
-        let (content, hints): (_, &[_]) = match &self.form {
+        let (content, hints): (_, &[_]) = match (&self.form, &self.settings) {
             _ if self.state.scan.is_none() => (
                 self.consent_view(cx),
                 &[("← →", "Move"), ("Enter", "Choose"), ("Esc", "Quit")],
             ),
-            Some(form) => (
+            (Some(form), _) => (
                 self.form_view(form, cx),
                 &[("Tab", "Next field"), ("Enter", "Save"), ("Esc", "Cancel")],
             ),
-            None if self.settings.is_some() => (
-                self.settings_view(cx),
-                &[("↑ ↓", "Move"), ("Enter", "Choose"), ("Esc", "Back")],
+            (None, Some(settings)) => (
+                self.settings_view(settings, cx),
+                &[("↑ ↓", "Move"), ("Enter", "Save"), ("Esc", "Cancel")],
             ),
-            None => {
+            (None, None) => {
                 actions = Some(self.actions(cx));
                 (
                     self.list_view(cx),

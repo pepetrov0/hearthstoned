@@ -17,6 +17,8 @@ const EXPIRY: u64 = 7 * 24 * 60 * 60;
 pub struct State {
     /// `None` until the user has said whether to scan.
     pub scan: Option<Scan>,
+    /// The addresses to scan, as the user wrote them; empty for this computer's network.
+    pub scan_ranges: String,
     /// Removed by the user, so the scan must not add them again.
     pub hidden: BTreeSet<String>,
     /// When each unreachable host first failed to answer, in Unix time.
@@ -255,6 +257,16 @@ mod tests {
         assert!(remove_realm(&file, "c.org").is_err());
         assert_eq!(read(), "broken [");
         fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn reads_older_state() {
+        for (old, scan) in [("off", Scan::Off), ("local", Scan::On), ("wide", Scan::On)] {
+            let text = format!("scan = \"{old}\"\nhidden = [\"a.org\"]");
+            let state: State = toml::from_str(&text).unwrap();
+            assert_eq!(state.scan, Some(scan));
+            assert!(state.hidden.contains("a.org"));
+        }
     }
 
     #[test]

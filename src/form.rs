@@ -3,8 +3,9 @@
 use std::ops::Range;
 
 use gpui::{
-    Bounds, Context, Div, ElementInputHandler, EntityInputHandler, IntoElement, KeyDownEvent,
-    Pixels, Point, Stateful, Styled, UTF16Selection, Window, canvas, div, prelude::*, px, rgb,
+    App, Bounds, Context, Div, ElementId, ElementInputHandler, EntityInputHandler, IntoElement,
+    KeyDownEvent, Keystroke, Pixels, Point, Stateful, Styled, UTF16Selection, Window, canvas, div,
+    prelude::*, px, rgb,
 };
 
 use crate::{CONFIG, ERROR, GLOW, GROUND, LINE, Picker, SURFACE, button, store, title};
@@ -15,15 +16,83 @@ const LABELS: [&str; 3] = [
     "Client version, such as 3.3.5a (optional)",
 ];
 
+// shortcut: typing, pasting and deleting at the end only. Use a text input component
+// if users need a cursor or selection.
+#[derive(Default)]
+pub struct TextField {
+    pub value: String,
+    /// Text an input method is still composing, shown after the value.
+    composing: String,
+}
+
+impl TextField {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            composing: String::new(),
+        }
+    }
+
+    /// Keeps the text that is still being composed.
+    pub fn commit(&mut self) {
+        self.value.push_str(&std::mem::take(&mut self.composing));
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.composing.clear();
+        self.value.extend(text.chars().filter(|c| !c.is_control()));
+    }
+
+    /// Handles deleting and pasting. Returns whether the key was one of those.
+    pub fn key(&mut self, key: &Keystroke, cx: &mut App) -> bool {
+        match key.key.as_str() {
+            "backspace" => {
+                self.value.pop();
+            }
+            "v" if key.modifiers.secondary(cx) => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    self.type_text(text.trim());
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn view(&self, id: impl Into<ElementId>, focused: bool) -> Stateful<Div> {
+        let text = div().flex_shrink_0().whitespace_nowrap();
+        let field = div()
+            .id(id)
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .h(px(44.))
+            .px_3()
+            .overflow_hidden()
+            .bg(rgb(SURFACE))
+            .border_2()
+            .border_color(rgb(if focused { GLOW } else { LINE }))
+            .cursor_text();
+        if !focused {
+            return field.child(text.child(self.value.clone()));
+        }
+        // Laid out from the right, so that text too long for the field keeps its end and
+        // the caret in view.
+        field
+            .flex_row_reverse()
+            .child(div().flex_1())
+            .child(div().flex_shrink_0().w(px(2.)).h(px(20.)).bg(rgb(GLOW)))
+            .child(text.child(format!("{}{}", self.value, self.composing)))
+    }
+}
+
 #[derive(Default)]
 pub struct Form {
     /// Name, address and client version.
-    values: [String; 3],
+    values: [TextField; 3],
     field: usize,
     /// The host of the realm being edited; `None` when adding one.
     editing: Option<String>,
-    /// Text an input method is still composing, shown after the field's value.
-    composing: String,
     error: String,
     /// The Remove button was clicked once and now asks to confirm.
     confirm_remove: bool,
@@ -31,16 +100,8 @@ pub struct Form {
 
 impl Form {
     fn focus(&mut self, field: usize) {
-        self.values[self.field].push_str(&std::mem::take(&mut self.composing));
+        self.values[self.field].commit();
         self.field = field;
-    }
-
-    // shortcut: typing, pasting and deleting at the end only. Use a text input component
-    // if users need a cursor or selection.
-    fn type_text(&mut self, text: &str) {
-        self.composing.clear();
-        self.values[self.field].extend(text.chars().filter(|c| !c.is_control()));
-        self.error.clear();
     }
 }
 
@@ -56,9 +117,9 @@ impl Picker {
         };
         self.form = Some(Form {
             values: [
-                realm.name.clone(),
-                realm.host.clone(),
-                realm.version.clone().unwrap_or_default(),
+                TextField::new(&realm.name),
+                TextField::new(&realm.host),
+                TextField::new(realm.version.clone().unwrap_or_default()),
             ],
             editing: Some(realm.host.clone()),
             ..Form::default()
@@ -93,7 +154,7 @@ impl Picker {
     fn save_form(&mut self, cx: &mut Context<Self>) {
         let Some(form) = &mut self.form else { return };
         form.focus(form.field);
-        let [name, host, version] = &form.values;
+        let [name, host, version] = form.values.each_ref().map(|f| f.value.as_str());
         let old = form.editing.as_deref();
         match store::save_realm(&self.dir.join(CONFIG), old, name, host, version, false) {
             Ok(realm) => {
@@ -134,21 +195,34 @@ impl Picker {
             "enter" if form.field == 0 => form.focus(1),
             "enter" => self.save_form(cx),
             "delete" if key.modifiers.secondary(cx) => self.remove_realm(cx),
-            "backspace" => {
-                form.values[form.field].pop();
-            }
-            "v" if key.modifiers.secondary(cx) => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    form.type_text(text.trim());
-                }
-            }
+            _ if form.values[form.field].key(key, cx) => form.error.clear(),
             _ => return,
         }
         cx.stop_propagation();
         cx.notify();
     }
 
-    /// Connects the window's text input (keyboard layouts, input methods) to the form.
+    /// The text field that has the keyboard, if any.
+    fn text_field(&self) -> Option<&TextField> {
+        match (&self.form, &self.settings) {
+            (Some(form), _) => Some(&form.values[form.field]),
+            (None, Some(settings)) if settings.on => Some(&settings.ranges),
+            _ => None,
+        }
+    }
+
+    /// The same, with the error message that typing clears.
+    fn text_field_mut(&mut self) -> Option<(&mut TextField, &mut String)> {
+        match (&mut self.form, &mut self.settings) {
+            (Some(form), _) => Some((&mut form.values[form.field], &mut form.error)),
+            (None, Some(settings)) if settings.on => {
+                Some((&mut settings.ranges, &mut settings.error))
+            }
+            _ => None,
+        }
+    }
+
+    /// Connects the window's text input (keyboard layouts, input methods) to the text field.
     pub fn text_input(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (view, focus) = (cx.entity(), self.focus.clone());
         canvas(
@@ -162,29 +236,14 @@ impl Picker {
 
     pub fn form_view(&self, form: &Form, cx: &mut Context<Self>) -> Stateful<Div> {
         let field = |i: usize, cx: &mut Context<Self>| {
-            let active = form.field == i;
-            let composing = if active { form.composing.as_str() } else { "" };
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(div().text_sm().child(LABELS[i]))
                 .child(
-                    div()
-                        .id(i)
-                        .flex()
-                        .items_center()
-                        .h(px(44.))
-                        .px_3()
-                        .overflow_hidden()
-                        .bg(rgb(SURFACE))
-                        .border_2()
-                        .border_color(rgb(if active { GLOW } else { LINE }))
-                        .cursor_text()
-                        .child(format!("{}{composing}", form.values[i]))
-                        .when(active, |d| {
-                            d.child(div().flex_shrink_0().w(px(2.)).h(px(20.)).bg(rgb(GLOW)))
-                        })
+                    form.values[i]
+                        .view(i, form.field == i)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(form) = &mut this.form {
                                 form.focus(i);
@@ -269,9 +328,8 @@ impl EntityInputHandler for Picker {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let form = self.form.as_ref()?;
-        let end =
-            form.values[form.field].encode_utf16().count() + form.composing.encode_utf16().count();
+        let field = self.text_field()?;
+        let end = field.value.encode_utf16().count() + field.composing.encode_utf16().count();
         Some(UTF16Selection {
             range: end..end,
             reversed: false,
@@ -279,14 +337,14 @@ impl EntityInputHandler for Picker {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        let form = self.form.as_ref().filter(|f| !f.composing.is_empty())?;
-        let start = form.values[form.field].encode_utf16().count();
-        Some(start..start + form.composing.encode_utf16().count())
+        let field = self.text_field().filter(|f| !f.composing.is_empty())?;
+        let start = field.value.encode_utf16().count();
+        Some(start..start + field.composing.encode_utf16().count())
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(form) = &mut self.form {
-            form.focus(form.field);
+        if let Some((field, _)) = self.text_field_mut() {
+            field.commit();
             cx.notify();
         }
     }
@@ -298,8 +356,9 @@ impl EntityInputHandler for Picker {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(form) = &mut self.form {
-            form.type_text(text);
+        if let Some((field, error)) = self.text_field_mut() {
+            field.type_text(text);
+            error.clear();
             cx.notify();
         }
     }
@@ -312,8 +371,8 @@ impl EntityInputHandler for Picker {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(form) = &mut self.form {
-            form.composing = text.into();
+        if let Some((field, _)) = self.text_field_mut() {
+            field.composing = text.into();
             cx.notify();
         }
     }
@@ -338,7 +397,7 @@ impl EntityInputHandler for Picker {
     }
 
     fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
-        self.form.is_some()
+        self.text_field().is_some()
     }
 }
 

@@ -54,7 +54,8 @@ Run `hearthstoned`, choose a realm, then start the game as you normally do. Hear
 | Realm list | `E` / `F2`    | Edit the selected realm        |
 | Realm list | `S`           | Open the settings              |
 | Realm list | `Esc`         | Quit                           |
-| Settings   | `↑` / `↓`, `Enter` | Choose how far to scan    |
+| Settings   | `↑` / `↓`     | Turn the scan off or on        |
+| Settings   | `Enter`       | Save                           |
 | Settings   | `Esc`         | Close                          |
 | Form       | `Tab`, `Shift+Tab`, `↑`, `↓` | Move between fields          |
 | Form       | `Enter`       | Go to the address, or save     |
@@ -90,10 +91,10 @@ The `.hearthstoned` folder holds cached icons and the app's notes, such as which
 
 On start, Hearthstoned:
 
-- scans for servers by connecting to port `3724`, as far as **Settings** says:
-  - **This network**: every address in each private IPv4 `/24` network your computer is on
-  - **Wider network**: the same, then the rest of each `/16` (about 65,000 addresses, several minutes)
-  - **Off**: no scan
+- scans for servers by connecting to port `3724` on the addresses in **Settings**, if the scan is on:
+  - by default, the 254 addresses around each private IPv4 address of your computer, such as `10.7.0.X`
+  - or the ones you enter, such as `10.7.1.X, 10.7.2.X`; `X` stands for every number and can replace the last two, so `10.7.X.X` is about 65,000 addresses and takes about 6 minutes
+  - only private addresses (`10.*`, `172.16.*` to `172.31.*`, `192.168.*`) are accepted
 - connects to each saved realm to check its status
 - downloads missing icons over HTTPS from each realm's website
 

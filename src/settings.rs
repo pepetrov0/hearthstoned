@@ -2,36 +2,66 @@
 
 use gpui::{Context, Div, KeyDownEvent, Stateful, div, prelude::*, px, rgb};
 
-use crate::realm::Scan;
-use crate::{GLOW, LINE, MUTED, Picker, SURFACE, button, title};
+use crate::form::TextField;
+use crate::realm::{self, Scan};
+use crate::{ERROR, GLOW, GROUND, LINE, MUTED, Picker, SURFACE, button, title};
 
-const CHOICES: [(Scan, &str, &str); 3] = [
-    (Scan::Off, "Off", "Do not look for servers."),
-    (
-        Scan::Local,
-        "This network",
-        "The 254 addresses around yours.",
-    ),
-    (
-        Scan::Wide,
-        "Wider network",
-        "About 65,000 addresses. Takes several minutes and may trigger security alerts.",
-    ),
-];
+/// The settings as shown; nothing changes until they are saved.
+pub struct Settings {
+    pub on: bool,
+    pub ranges: TextField,
+    pub error: String,
+}
 
 impl Picker {
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
-        self.settings = CHOICES.iter().position(|c| Some(c.0) == self.state.scan);
+        let (ranges, error) = match self.scan_ranges() {
+            Ok(ranges) => (ranges, String::new()),
+            Err(e) => (
+                String::new(),
+                format!("Cannot read your network address: {e}"),
+            ),
+        };
+        self.settings = Some(Settings {
+            on: self.state.scan == Some(Scan::On),
+            ranges: TextField::new(ranges),
+            error,
+        });
         cx.notify();
     }
 
-    fn choose_scan(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
+        let mut scan = Scan::Off;
+        let mut ranges = self.state.scan_ranges.clone();
+        if settings.on {
+            settings.ranges.commit();
+            scan = Scan::On;
+            ranges = settings.ranges.value.trim().to_owned();
+            if let Err(e) = realm::targets(&ranges) {
+                settings.error = e;
+                return cx.notify();
+            }
+            // Left at the default, it keeps following the network this computer is on.
+            if realm::own_ranges().is_ok_and(|own| own == ranges) {
+                ranges.clear();
+            }
+        }
         self.settings = None;
-        let scan = CHOICES[index].0;
-        if Some(scan) != self.state.scan {
+        if Some(scan) != self.state.scan || ranges != self.state.scan_ranges {
+            self.state.scan_ranges = ranges;
             self.set_scan(scan, cx);
         }
         cx.notify();
+    }
+
+    fn turn_scan(&mut self, on: bool, cx: &mut Context<Self>) {
+        if let Some(settings) = &mut self.settings {
+            settings.on = on;
+            cx.notify();
+        }
     }
 
     fn set_scan(&mut self, scan: Scan, cx: &mut Context<Self>) {
@@ -42,7 +72,7 @@ impl Picker {
     }
 
     fn answer(&mut self, yes: bool, cx: &mut Context<Self>) {
-        self.set_scan(if yes { Scan::Local } else { Scan::Off }, cx);
+        self.set_scan(if yes { Scan::On } else { Scan::Off }, cx);
     }
 
     pub fn consent_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -79,7 +109,7 @@ impl Picker {
             .child(
                 div()
                     .text_color(rgb(MUTED))
-                    .child("You can change this later in Settings."),
+                    .child("You can change this, and the addresses to try, in Settings."),
             )
             .child(
                 div()
@@ -90,35 +120,40 @@ impl Picker {
             )
     }
 
+    /// Keys that are not handled here go on to the text input.
     pub fn settings_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let Some(cursor) = self.settings else { return };
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
         match event.keystroke.key.as_str() {
-            "up" => self.settings = Some(cursor.saturating_sub(1)),
-            "down" => self.settings = Some((cursor + 1).min(CHOICES.len() - 1)),
-            "enter" => self.choose_scan(cursor, cx),
+            "up" => settings.on = false,
+            "down" => settings.on = true,
+            "tab" => settings.on = !settings.on,
+            "enter" => self.save_settings(cx),
             "escape" => self.settings = None,
+            _ if settings.on && settings.ranges.key(&event.keystroke, cx) => {
+                settings.error.clear();
+            }
             _ => return,
         }
         cx.stop_propagation();
         cx.notify();
     }
 
-    pub fn settings_view(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let choices = CHOICES.iter().enumerate().map(|(i, &(scan, label, note))| {
-            let current = Some(scan) == self.state.scan;
-            let highlighted = self.settings == Some(i);
+    pub fn settings_view(&self, settings: &Settings, cx: &mut Context<Self>) -> Stateful<Div> {
+        let choice = |on: bool, label: &'static str, note: &'static str| {
+            let current = settings.on == on;
             div()
-                .id(i)
+                .id(label)
                 .flex()
                 .flex_shrink_0()
                 .gap_3()
                 .p_3()
                 .bg(rgb(SURFACE))
                 .border_2()
-                .border_color(rgb(if highlighted { GLOW } else { SURFACE }))
+                .border_color(rgb(if current { GLOW } else { SURFACE }))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(LINE)))
-                // A mark as well as the highlight, to show which one is in force.
                 .child(
                     div()
                         .flex()
@@ -141,8 +176,8 @@ impl Picker {
                         .child(label)
                         .child(div().text_sm().text_color(rgb(MUTED)).child(note)),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.choose_scan(i, cx)))
-        });
+                .on_click(cx.listener(move |this, _, _, cx| this.turn_scan(on, cx)))
+        };
 
         div()
             .id("settings-view")
@@ -152,22 +187,45 @@ impl Picker {
             .gap_2()
             .p_4()
             .child(title("Network scan"))
+            .child(choice(false, "Off", "Do not look for servers."))
+            .child(choice(
+                true,
+                "On",
+                "Look for servers each time Hearthstoned starts.",
+            ))
+            .child(div().pt_2().text_sm().child("Addresses to scan"))
             .child(
-                div()
-                    .pb_2()
-                    .child("How far to look for servers each time Hearthstoned starts."),
+                settings
+                    .ranges
+                    .view("ranges", settings.on)
+                    .on_click(cx.listener(|this, _, _, cx| this.turn_scan(true, cx))),
             )
-            .children(choices)
+            .child(div().text_sm().text_color(rgb(MUTED)).child(
+                "X stands for every number. Separate several with commas: 10.7.1.X, 10.7.2.X. \
+                 Two X, as in 10.7.X.X, take about 6 minutes and may trigger security alerts.",
+            ))
+            .when(!settings.error.is_empty(), |d| {
+                d.child(div().text_color(rgb(ERROR)).child(settings.error.clone()))
+            })
             .child(
                 div()
                     .flex()
+                    .gap_2()
                     .pt_2()
-                    .child(button("back", "Back", false).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.settings = None;
-                            cx.notify();
-                        },
-                    ))),
+                    .child(
+                        button("save-settings", "Save changes", true)
+                            .bg(rgb(GLOW))
+                            .text_color(rgb(GROUND))
+                            .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
+                    )
+                    .child(
+                        button("cancel-settings", "Cancel", false).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.settings = None;
+                                cx.notify();
+                            },
+                        )),
+                    ),
             )
     }
 }
@@ -192,12 +250,12 @@ mod tests {
         cx.update(|window, cx| window.focus(&picker.read(cx).focus.clone(), cx));
         picker.read_with(cx, |picker, _| {
             assert!(picker.state.scan.is_none());
-            assert!(picker.scanning.is_none());
+            assert!(!picker.scanning);
         });
 
         // "Don't scan" is highlighted to begin with.
         cx.simulate_keystrokes("enter");
-        picker.read_with(cx, |picker, _| assert!(picker.scanning.is_none()));
+        picker.read_with(cx, |picker, _| assert!(!picker.scanning));
         let state = crate::store::State::load(&dir.join(crate::STATE));
         assert_eq!(state.scan, Some(Scan::Off));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -213,11 +271,23 @@ mod tests {
         let (picker, cx) = cx.add_window_view(|_, cx| Picker::new(dir.clone(), cx));
         cx.update(|window, cx| window.focus(&picker.read(cx).focus.clone(), cx));
         cx.run_until_parked();
-        cx.simulate_keystrokes("s up enter");
+
+        // A range that cannot be used is not saved. (Saving a usable one would really scan.)
+        cx.simulate_keystrokes("s");
+        cx.run_until_parked();
+        cx.simulate_input(", 8.8.8.X");
+        cx.simulate_keystrokes("enter");
+        picker.read_with(cx, |picker, _| {
+            let settings = picker.settings.as_ref().unwrap();
+            assert!(settings.ranges.value.ends_with(", 8.8.8.X"));
+            assert!(settings.error.contains("8.8.8.X"));
+            assert!(picker.state.scan_ranges.is_empty());
+        });
+        cx.simulate_keystrokes("up enter");
 
         picker.read_with(cx, |picker, _| {
             assert!(picker.settings.is_none());
-            assert!(picker.scanning.is_none());
+            assert!(!picker.scanning);
         });
         let state = crate::store::State::load(&dir.join(crate::STATE));
         assert_eq!(state.scan, Some(Scan::Off));

@@ -100,45 +100,22 @@ fn short_name(found: Option<String>) -> String {
     }
 }
 
-/// How far to look for servers.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+/// Whether to look for servers.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scan {
-    #[default]
     Off,
-    Local,
-    Wide,
+    // The names in state files from before the addresses could be chosen.
+    #[serde(alias = "local", alias = "wide")]
+    On,
 }
 
 // Higher overflows the Linux neighbour table on a /16, and servers get missed.
 const SCAN_WORKERS: usize = 128;
 
-/// The `/24` around each private address, or with `wide` the rest of its `/16`.
-fn targets(ips: &[Ipv4Addr], wide: bool) -> BTreeSet<Ipv4Addr> {
-    let private = || ips.iter().filter(|ip| ip.is_private());
-    let local: BTreeSet<Ipv4Addr> = private()
-        .flat_map(|ip| {
-            let [a, b, c, _] = ip.octets();
-            (1..255).map(move |d| Ipv4Addr::new(a, b, c, d))
-        })
-        .collect();
-    if !wide {
-        return local;
-    }
-    private()
-        .flat_map(|ip| {
-            let [a, b, ..] = ip.octets();
-            (1..u16::MAX).map(move |n| {
-                let [c, d] = n.to_be_bytes();
-                Ipv4Addr::new(a, b, c, d)
-            })
-        })
-        .filter(|ip| !local.contains(ip))
-        .collect()
-}
-
-/// Finds machines that accept connections on the login port, until `cancel` is set.
-pub fn scan_lan(wide: bool, cancel: &AtomicBool) -> io::Result<Vec<Realm>> {
+/// The ranges to scan by default, such as `10.7.0.X`: one around each private address of
+/// this computer.
+pub fn own_ranges() -> io::Result<String> {
     let ips: Vec<Ipv4Addr> = if_addrs::get_if_addrs()?
         .iter()
         .filter_map(|iface| match iface.ip() {
@@ -146,7 +123,65 @@ pub fn scan_lan(wide: bool, cancel: &AtomicBool) -> io::Result<Vec<Realm>> {
             IpAddr::V6(_) => None,
         })
         .collect();
-    let queue = Mutex::new(targets(&ips, wide).into_iter());
+    Ok(ranges_around(&ips))
+}
+
+fn ranges_around(ips: &[Ipv4Addr]) -> String {
+    let ranges: BTreeSet<String> = ips
+        .iter()
+        .filter(|ip| ip.is_private())
+        .map(|ip| {
+            let [a, b, c, _] = ip.octets();
+            format!("{a}.{b}.{c}.X")
+        })
+        .collect();
+    ranges.into_iter().collect::<Vec<_>>().join(", ")
+}
+
+/// The numbers of an address, with `None` for each `X`.
+fn octets(range: &str) -> Option<[Option<u8>; 4]> {
+    let octets: Option<Vec<_>> = range
+        .split('.')
+        .map(|octet| match octet {
+            "x" | "X" => Some(None),
+            _ => octet.parse().ok().map(Some),
+        })
+        .collect();
+    octets?.try_into().ok()
+}
+
+/// The addresses in a list of ranges such as `10.7.1.X, 10.7.2.X`.
+pub fn targets(ranges: &str) -> Result<Vec<Ipv4Addr>, String> {
+    let mut targets = BTreeSet::new();
+    for range in ranges
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|range| !range.is_empty())
+    {
+        let Some([Some(a), Some(b), c, d]) = octets(range) else {
+            return Err(format!(
+                "Cannot use “{range}”. Write it like 10.7.1.X; only the last two numbers can be X."
+            ));
+        };
+        // Never port scan the internet.
+        if !Ipv4Addr::new(a, b, 0, 0).is_private() {
+            return Err(format!(
+                "Cannot use “{range}”. Local addresses start with 10, 172.16 to 172.31, or 192.168."
+            ));
+        }
+        for c in c.map_or(0..=255, |c| c..=c) {
+            // 0 and 255 are not machines.
+            targets.extend(
+                d.map_or(1..=254, |d| d..=d)
+                    .map(|d| Ipv4Addr::new(a, b, c, d)),
+            );
+        }
+    }
+    Ok(targets.into_iter().collect())
+}
+
+/// Finds the machines that accept connections on the login port, until `cancel` is set.
+pub fn scan_lan(targets: Vec<Ipv4Addr>, cancel: &AtomicBool) -> Vec<Realm> {
+    let queue = Mutex::new(targets.into_iter());
     let probe = || {
         let mut found = Vec::new();
         while !cancel.load(Ordering::Relaxed) {
@@ -165,14 +200,14 @@ pub fn scan_lan(wide: bool, cancel: &AtomicBool) -> io::Result<Vec<Realm>> {
         }
         found
     };
-    Ok(thread::scope(|scope| {
+    thread::scope(|scope| {
         let workers: Vec<_> = (0..SCAN_WORKERS).map(|_| scope.spawn(probe)).collect();
         workers
             .into_iter()
             .filter_map(|w| w.join().ok())
             .flatten()
             .collect()
-    }))
+    })
 }
 
 /// The client's realmlist files. TBC and WotLK keep one per locale, vanilla keeps it
@@ -273,12 +308,29 @@ mod tests {
 
     #[test]
     fn picks_scan_targets() {
-        let ips = [Ipv4Addr::new(10, 7, 0, 169), Ipv4Addr::new(8, 8, 8, 8)];
-        let (local, wide) = (targets(&ips, false), targets(&ips, true));
-        assert_eq!(local.len(), 254);
-        assert_eq!(local.len() + wide.len(), 65534);
-        assert!(wide.contains(&Ipv4Addr::new(10, 7, 200, 1)));
-        assert!(local.is_disjoint(&wide));
+        let ips = [
+            Ipv4Addr::new(10, 7, 0, 169),
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(192, 168, 1, 2),
+        ];
+        assert_eq!(ranges_around(&ips), "10.7.0.X, 192.168.1.X");
+
+        let count = |ranges| targets(ranges).unwrap().len();
+        assert_eq!(count(""), 0);
+        assert_eq!(count("10.7.1.X, 10.7.2.x"), 508);
+        assert_eq!(count("10.7.1.X 10.7.1.X,"), 254);
+        assert_eq!(count("10.7.X.X"), 256 * 254);
+        assert_eq!(targets("10.7.1.5").unwrap(), [Ipv4Addr::new(10, 7, 1, 5)]);
+        for bad in [
+            "10.7.1",
+            "10.X.X.X",
+            "10.7.1.256",
+            "8.8.8.X",
+            "10.7.1.X.X",
+            "a",
+        ] {
+            assert!(targets(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
