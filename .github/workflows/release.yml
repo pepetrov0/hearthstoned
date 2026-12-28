@@ -47,6 +47,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" hearthstoned* --repo "$GITHUB_REPOSITORY" --generate-notes
+      # Named in full, so that a missing file fails the release. The artifacts keep their folders.
+      - run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes \
+            hearthstoned-linux-x86_64.tar.gz target/release/hearthstoned.exe
         env:
           GH_TOKEN: ${{ github.token }}
