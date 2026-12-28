@@ -8,7 +8,9 @@ use gpui::{
     prelude::*, px, rgb,
 };
 
-use crate::{CONFIG, ERROR, GLOW, GROUND, LINE, Picker, SURFACE, button, store, title};
+use crate::{
+    ERROR, GLOW, LINE, Picker, SURFACE, Screen, button, error_text, primary_button, store, title,
+};
 
 const LABELS: [&str; 3] = [
     "Name",
@@ -107,7 +109,7 @@ impl Form {
 
 impl Picker {
     pub fn open_form(&mut self, cx: &mut Context<Self>) {
-        self.form = Some(Form::default());
+        self.screen = Screen::Form(Form::default());
         cx.notify();
     }
 
@@ -115,7 +117,7 @@ impl Picker {
         let Some(realm) = self.realms.get(index) else {
             return;
         };
-        self.form = Some(Form {
+        self.screen = Screen::Form(Form {
             values: [
                 TextField::new(&realm.name),
                 TextField::new(&realm.host),
@@ -128,15 +130,16 @@ impl Picker {
     }
 
     fn remove_realm(&mut self, cx: &mut Context<Self>) {
-        let Some(form) = &mut self.form else { return };
+        let Screen::Form(form) = &mut self.screen else {
+            return;
+        };
         let Some(host) = form.editing.clone() else {
             return;
         };
-        match store::remove_realm(&self.dir.join(CONFIG), &host) {
+        match store::remove_realm(&self.dir, &host) {
             Ok(()) => {
-                self.form = None;
-                self.realms.retain(|r| r.host != host);
-                self.selected = self.selected.min(self.realms.len());
+                self.screen = Screen::List;
+                self.unlist(&host);
                 self.state.seen(&host);
                 self.state.hidden.insert(host);
                 self.save_state();
@@ -146,20 +149,17 @@ impl Picker {
         cx.notify();
     }
 
-    fn close_form(&mut self, cx: &mut Context<Self>) {
-        self.form = None;
-        cx.notify();
-    }
-
     fn save_form(&mut self, cx: &mut Context<Self>) {
-        let Some(form) = &mut self.form else { return };
+        let Screen::Form(form) = &mut self.screen else {
+            return;
+        };
         form.focus(form.field);
         let [name, host, version] = form.values.each_ref().map(|f| f.value.as_str());
         let old = form.editing.as_deref();
-        match store::save_realm(&self.dir.join(CONFIG), old, name, host, version, false) {
+        match store::save_realm(&self.dir, old, name, host, version, false) {
             Ok(realm) => {
                 let old = form.editing.take();
-                self.form = None;
+                self.screen = Screen::List;
                 self.load_icon(realm.host.clone(), cx);
                 self.check(vec![realm.host.clone()], cx);
                 self.state.hidden.remove(&realm.host);
@@ -173,9 +173,7 @@ impl Picker {
                     Some(i) => self.realms[i] = realm,
                     None => self.realms.push(realm),
                 }
-                crate::realm::sort(&mut self.realms);
-                let saved = self.realms.iter().position(|r| r.host == host);
-                self.selected = saved.unwrap_or(0);
+                self.sort_and_select(Some(&host));
                 self.scroll.scroll_to_item(self.selected);
             }
             Err(e) => form.error = e,
@@ -185,12 +183,15 @@ impl Picker {
 
     /// Keys that are not handled here go on to the text input.
     pub fn form_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let Some(form) = &mut self.form else { return };
+        let Screen::Form(form) = &mut self.screen else {
+            return;
+        };
         let key = &event.keystroke;
+        let previous = (form.field + LABELS.len() - 1) % LABELS.len();
         match key.key.as_str() {
-            "escape" => self.close_form(cx),
-            "tab" if key.modifiers.shift => form.focus(form.field.checked_sub(1).unwrap_or(2)),
-            "up" => form.focus((form.field + LABELS.len() - 1) % LABELS.len()),
+            "escape" => self.close(cx),
+            "tab" if key.modifiers.shift => form.focus(previous),
+            "up" => form.focus(previous),
             "tab" | "down" => form.focus((form.field + 1) % LABELS.len()),
             "enter" if form.field == 0 => form.focus(1),
             "enter" => self.save_form(cx),
@@ -204,18 +205,18 @@ impl Picker {
 
     /// The text field that has the keyboard, if any.
     fn text_field(&self) -> Option<&TextField> {
-        match (&self.form, &self.settings) {
-            (Some(form), _) => Some(&form.values[form.field]),
-            (None, Some(settings)) if settings.on => Some(&settings.ranges),
+        match &self.screen {
+            Screen::Form(form) => Some(&form.values[form.field]),
+            Screen::Settings(settings) if settings.on => Some(&settings.ranges),
             _ => None,
         }
     }
 
     /// The same, with the error message that typing clears.
     fn text_field_mut(&mut self) -> Option<(&mut TextField, &mut String)> {
-        match (&mut self.form, &mut self.settings) {
-            (Some(form), _) => Some((&mut form.values[form.field], &mut form.error)),
-            (None, Some(settings)) if settings.on => {
+        match &mut self.screen {
+            Screen::Form(form) => Some((&mut form.values[form.field], &mut form.error)),
+            Screen::Settings(settings) if settings.on => {
                 Some((&mut settings.ranges, &mut settings.error))
             }
             _ => None,
@@ -245,7 +246,7 @@ impl Picker {
                     form.values[i]
                         .view(i, form.field == i)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(form) = &mut this.form {
+                            if let Screen::Form(form) = &mut this.screen {
                                 form.focus(i);
                                 cx.notify();
                             }
@@ -272,33 +273,27 @@ impl Picker {
             .gap_4()
             .p_4()
             .child(title(heading))
-            .child(field(0, cx))
-            .child(field(1, cx))
-            .child(field(2, cx))
-            .when(!form.error.is_empty(), |d| {
-                d.child(div().text_color(rgb(ERROR)).child(form.error.clone()))
-            })
+            .children((0..LABELS.len()).map(|i| field(i, cx)))
+            .children(error_text(&form.error))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        button("save", save, true)
-                            .bg(rgb(GLOW))
-                            .text_color(rgb(GROUND))
+                        primary_button("save", save)
                             .on_click(cx.listener(|this, _, _, cx| this.save_form(cx))),
                     )
                     .child(
                         button("cancel", "Cancel", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_form(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     )
                     .when(editing, |d| {
                         d.child(div().flex_1()).child(
                             button("remove", remove, false)
                                 .text_color(rgb(ERROR))
-                                .on_click(cx.listener(|this, _, _, cx| match &mut this.form {
-                                    Some(form) if !form.confirm_remove => {
+                                .on_click(cx.listener(|this, _, _, cx| match &mut this.screen {
+                                    Screen::Form(form) if !form.confirm_remove => {
                                         form.confirm_remove = true;
                                         cx.notify();
                                     }
@@ -409,11 +404,10 @@ mod tests {
 
     #[gpui::test]
     fn adds_a_realm_by_keyboard(cx: &mut TestAppContext) {
-        let dir = std::env::temp_dir().join(format!("hearthstoned-form-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_dir("form");
         std::fs::write(dir.join("realms.toml"), "").unwrap();
         std::fs::create_dir_all(dir.join(".hearthstoned")).unwrap();
-        std::fs::write(dir.join(crate::STATE), "scan = \"off\"").unwrap();
+        std::fs::write(dir.join(store::STATE), "scan = \"off\"").unwrap();
 
         let (picker, cx) = cx.add_window_view(|_, cx| Picker::new(dir.clone(), cx));
         cx.update(|window, cx| window.focus(&picker.read(cx).focus.clone(), cx));
@@ -427,7 +421,7 @@ mod tests {
         cx.simulate_keystrokes("enter");
 
         picker.read_with(cx, |picker, _| {
-            assert!(picker.form.is_none());
+            assert!(matches!(picker.screen, Screen::List));
             assert_eq!(picker.realms[0].name, "Home");
             assert_eq!(picker.realms[0].host, "127.0.0.1:1");
         });

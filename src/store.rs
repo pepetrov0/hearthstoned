@@ -7,10 +7,25 @@ use std::{fs, io};
 use serde::{Deserialize, Serialize};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
-use crate::realm::{self, Realm, Scan};
+use crate::realm::{self, Realm};
+
+const CONFIG: &str = "realms.toml";
+/// Holds the state and the downloaded icons.
+pub const FOLDER: &str = ".hearthstoned";
+pub const STATE: &str = ".hearthstoned/state.toml";
 
 /// How long a realm may be unreachable before it is removed, in seconds.
 const EXPIRY: u64 = 7 * 24 * 60 * 60;
+
+/// Whether to look for servers.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scan {
+    Off,
+    // The names in state files from before the addresses could be chosen.
+    #[serde(alias = "local", alias = "wide")]
+    On,
+}
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -26,18 +41,19 @@ pub struct State {
 }
 
 impl State {
-    pub fn load(file: &Path) -> Self {
-        fs::read_to_string(file)
+    /// `dir` is the folder of the game, here and below.
+    pub fn load(dir: &Path) -> Self {
+        fs::read_to_string(dir.join(STATE))
             .ok()
             .and_then(|text| toml::from_str(&text).ok())
             .unwrap_or_default()
     }
 
-    pub fn save(&self, file: &Path) -> io::Result<()> {
-        if let Some(dir) = file.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        replace(file, &toml::to_string(self).map_err(io::Error::other)?)
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        replace(
+            &dir.join(STATE),
+            toml::to_string(self).map_err(io::Error::other)?,
+        )
     }
 
     pub fn seen(&mut self, host: &str) {
@@ -70,33 +86,47 @@ impl State {
 }
 
 /// Writes through a temporary file, so that a failure never leaves half a file.
-fn replace(file: &Path, text: &str) -> io::Result<()> {
+pub fn replace(file: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
     let partial = file.with_added_extension("partial");
-    fs::write(&partial, text)?;
+    fs::write(&partial, contents)?;
     fs::rename(partial, file)
+}
+
+/// The text of a file, empty if there is no such file yet.
+pub fn read_or_empty(file: &Path) -> io::Result<String> {
+    match fs::read_to_string(file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
+}
+
+/// Returns the usable realms and the names of the invalid ones.
+pub fn load_realms(dir: &Path) -> Result<(Vec<Realm>, Vec<String>), String> {
+    // A new install has no file yet; adding or finding a realm creates it.
+    let text = read_or_empty(&dir.join(CONFIG)).map_err(|e| e.to_string())?;
+    realm::parse(&text).map_err(|e| e.to_string())
 }
 
 /// Applies `change` to the realm tables, keeping the user's comments and layout.
 fn modify(
-    file: &Path,
+    dir: &Path,
     change: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
 ) -> Result<(), String> {
-    let text = match fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("Cannot read realms.toml: {e}")),
-    };
+    let file = dir.join(CONFIG);
+    let text = read_or_empty(&file).map_err(|e| format!("Cannot read realms.toml: {e}"))?;
     // Never write to a file we cannot understand.
     let invalid = |e: &dyn std::fmt::Display| format!("Fix realms.toml first: {e}");
     realm::parse(&text).map_err(|e| invalid(&e))?;
     let mut document: DocumentMut = text
-        .trim_start_matches('\u{feff}')
         .parse()
         .map_err(|e: toml_edit::TomlError| invalid(&e))?;
     change(&mut document)?;
     let text = document.to_string();
     realm::parse(&text).map_err(|e| invalid(&e))?;
-    replace(file, &text).map_err(|e| format!("Cannot save realms.toml: {e}"))
+    replace(&file, text).map_err(|e| format!("Cannot save realms.toml: {e}"))
 }
 
 fn tables(document: &mut DocumentMut) -> Result<&mut ArrayOfTables, String> {
@@ -116,12 +146,12 @@ fn is_host(table: &Table, host: &str) -> bool {
 
 /// Adds a realm, or changes the one whose host is `old`.
 pub fn save_realm(
-    file: &Path,
+    dir: &Path,
     old: Option<&str>,
     name: &str,
     host: &str,
     version: &str,
-    lan: bool,
+    mut lan: bool,
 ) -> Result<Realm, String> {
     let (name, host, version) = (name.trim(), host.trim(), version.trim());
     if name.is_empty() {
@@ -130,15 +160,16 @@ pub fn save_realm(
     if !realm::valid_host(host) {
         return Err("Enter an address: an IP or hostname, without spaces or `http://`.".into());
     }
-    let mut lan = lan;
-    modify(file, |document| {
+    modify(dir, |document| {
         let comment = document.trailing().as_str().unwrap_or_default().to_owned();
         let realms = tables(document)?;
         let moved = old.is_none_or(|old| !old.eq_ignore_ascii_case(host));
         if moved && realms.iter().any(|t| is_host(t, host)) {
             return Err(format!("{host} is already in the list."));
         }
-        let set_version = |table: &mut Table| {
+        let fill = |table: &mut Table| {
+            table["name"] = value(name);
+            table["host"] = value(host);
             if version.is_empty() {
                 table.remove("version");
             } else {
@@ -151,16 +182,12 @@ pub fn save_realm(
                     .iter_mut()
                     .find(|t| is_host(t, old))
                     .ok_or("This realm is no longer in realms.toml.")?;
-                table["name"] = value(name);
-                table["host"] = value(host);
-                set_version(table);
+                fill(table);
                 lan = table.get("lan").and_then(Item::as_bool).unwrap_or(false);
             }
             None => {
                 let mut table = Table::new();
-                table["name"] = value(name);
-                table["host"] = value(host);
-                set_version(&mut table);
+                fill(&mut table);
                 if lan {
                     table["lan"] = value(true);
                 }
@@ -187,8 +214,8 @@ pub fn save_realm(
     })
 }
 
-pub fn remove_realm(file: &Path, host: &str) -> Result<(), String> {
-    modify(file, |document| {
+pub fn remove_realm(dir: &Path, host: &str) -> Result<(), String> {
+    modify(dir, |document| {
         let realms = tables(document)?;
         // The comment above the first realm is usually the header of the file.
         let header = realms
@@ -212,16 +239,17 @@ mod tests {
 
     #[test]
     fn edits_realms() {
-        let file = std::env::temp_dir().join(format!("hearthstoned-store-{}", std::process::id()));
+        let dir = crate::test_dir("store");
+        let file = dir.join(CONFIG);
         let read = || fs::read_to_string(&file).unwrap();
         let names = || -> Vec<String> {
             let (realms, _) = realm::parse(&read()).unwrap();
             realms.into_iter().map(|r| r.name).collect()
         };
-        fs::write(&file, "# header\n").unwrap();
+        fs::write(&file, "\u{feff}# header\n").unwrap();
 
         save_realm(
-            &file,
+            &dir,
             None,
             " My \"own\" \\ realm ",
             "a.org",
@@ -229,34 +257,33 @@ mod tests {
             false,
         )
         .unwrap();
-        save_realm(&file, None, "b", "10.0.0.5", "", true).unwrap();
+        save_realm(&dir, None, "b", "10.0.0.5", "", true).unwrap();
         assert!(read().starts_with("# header\n"));
         assert_eq!(names(), ["My \"own\" \\ realm", "b"]);
 
-        assert!(save_realm(&file, None, "c", "A.ORG", "", false).is_err());
-        assert!(save_realm(&file, None, "", "c.org", "", false).is_err());
-        assert!(save_realm(&file, None, "c", "http://c.org", "", false).is_err());
-        assert!(save_realm(&file, Some("a.org"), "c", "10.0.0.5", "", false).is_err());
+        assert!(save_realm(&dir, None, "c", "A.ORG", "", false).is_err());
+        assert!(save_realm(&dir, None, "", "c.org", "", false).is_err());
+        assert!(save_realm(&dir, None, "c", "http://c.org", "", false).is_err());
+        assert!(save_realm(&dir, Some("a.org"), "c", "10.0.0.5", "", false).is_err());
 
-        let renamed =
-            save_realm(&file, Some("10.0.0.5"), "B", "10.0.0.6", "3.3.5a", false).unwrap();
+        let renamed = save_realm(&dir, Some("10.0.0.5"), "B", "10.0.0.6", "3.3.5a", false).unwrap();
         assert!(renamed.lan, "an edit keeps the LAN mark");
         assert_eq!(renamed.version.as_deref(), Some("3.3.5a"));
         assert!(read().contains("version = \"1.12\""));
         assert_eq!(names(), ["My \"own\" \\ realm", "B"]);
 
-        remove_realm(&file, "a.org").unwrap();
+        remove_realm(&dir, "a.org").unwrap();
         assert!(read().starts_with("# header\n"));
         assert_eq!(names(), ["B"]);
-        remove_realm(&file, "10.0.0.6").unwrap();
+        remove_realm(&dir, "10.0.0.6").unwrap();
         assert!(read().contains("# header"));
         assert!(names().is_empty());
 
         fs::write(&file, "broken [").unwrap();
-        assert!(save_realm(&file, None, "c", "c.org", "", false).is_err());
-        assert!(remove_realm(&file, "c.org").is_err());
+        assert!(save_realm(&dir, None, "c", "c.org", "", false).is_err());
+        assert!(remove_realm(&dir, "c.org").is_err());
         assert_eq!(read(), "broken [");
-        fs::remove_file(&file).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

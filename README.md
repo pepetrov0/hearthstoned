@@ -82,7 +82,7 @@ lan = true # optional, shows the LAN icon
 
 The `host` is an IP address or hostname, with an optional port. The status check uses port `3724` if you leave it out.
 
-The `.hearthstoned` folder holds cached icons and the app's notes, such as which realms you removed so that the LAN scan does not add them again. Delete a cached icon to download it again.
+The `.hearthstoned` folder holds cached icons and the app's notes, such as which realms you removed so that the LAN scan does not add them again. Delete a cached icon to download it again. An empty file there marks a website without a usable icon, which is tried again after 7 days.
 
 > [!NOTE]
 > A realm offline for more than 7 days is deleted from `realms.toml` at the next check, as long as at least one other realm is reachable.

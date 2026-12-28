@@ -19,10 +19,20 @@ use gpui::{
     Image, ImageFormat, KeyDownEvent, MouseButton, ScrollHandle, Stateful, TitlebarOptions, Window,
     WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
-use realm::{Realm, Scan};
+use realm::Realm;
+use store::Scan;
 
-const CONFIG: &str = "realms.toml";
-const STATE: &str = ".hearthstoned/state.toml";
+/// What the window shows.
+enum Screen {
+    /// Asks whether to scan. `yes` is whether "Yes" is highlighted.
+    Consent {
+        yes: bool,
+    },
+    List,
+    /// "Add realm" or "Edit realm".
+    Form(form::Form),
+    Settings(settings::Settings),
+}
 
 struct Picker {
     dir: PathBuf,
@@ -33,13 +43,8 @@ struct Picker {
     scanning: bool,
     /// Stops the running scan.
     scan_cancel: Arc<AtomicBool>,
-    /// The settings, while they are open.
-    settings: Option<settings::Settings>,
-    /// Whether "Yes" is highlighted when asking to scan.
-    consent_yes: bool,
+    screen: Screen,
     message: String,
-    /// The "add realm" form, while it is open.
-    form: Option<form::Form>,
     /// By host; absent while the check is still running.
     online: HashMap<String, bool>,
     state: store::State,
@@ -51,24 +56,10 @@ struct Picker {
     icons: HashMap<String, Arc<Image>>,
 }
 
-/// Host names ignore case.
-fn is_current(realm: &Realm, current: Option<&str>) -> bool {
-    current.is_some_and(|host| realm.host.eq_ignore_ascii_case(host))
-}
-
 impl Picker {
     /// `dir` holds the configuration, the icon cache and the game.
     fn new(dir: PathBuf, cx: &mut Context<Self>) -> Self {
-        let file = dir.join(CONFIG);
-        // A new install has no file yet; adding or finding a realm creates it.
-        let config = std::fs::read_to_string(&file)
-            .or_else(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => Ok(String::new()),
-                _ => Err(e),
-            })
-            .map_err(|e| e.to_string())
-            .and_then(|text| realm::parse(&text).map_err(|e| e.to_string()));
-        let (mut realms, message) = match config {
+        let (mut realms, message) = match store::load_realms(&dir) {
             Ok((realms, bad)) if bad.is_empty() => (realms, String::new()),
             Ok((realms, bad)) => (
                 realms,
@@ -80,24 +71,26 @@ impl Picker {
         let current = realm::read_realmlist(&dir);
         let selected = realms
             .iter()
-            .position(|r| is_current(r, current.as_deref()))
+            .position(|r| current.as_deref().is_some_and(|host| r.is_at(host)))
             .unwrap_or(0);
         let scroll = ScrollHandle::new();
         scroll.scroll_to_item(selected);
+        let state = store::State::load(&dir);
 
         Self {
             online: HashMap::new(),
-            state: store::State::load(&dir.join(STATE)),
+            screen: match state.scan {
+                None => Screen::Consent { yes: false },
+                Some(_) => Screen::List,
+            },
+            state,
             dir,
             realms,
             selected,
             current,
             scanning: false,
             scan_cancel: Arc::default(),
-            settings: None,
-            consent_yes: false,
             message,
-            form: None,
             lan_found: 0,
             focus: cx.focus_handle(),
             scroll,
@@ -105,16 +98,17 @@ impl Picker {
         }
     }
 
-    /// Starts the background work: downloading icons and scanning the network.
+    /// Starts the background work: checking the realms, scanning the network and
+    /// downloading icons.
     fn start(&mut self, cx: &mut Context<Self>) {
-        for host in self.realms.iter().map(|r| r.host.clone()) {
-            self.load_icon(host, cx);
-        }
         let hosts: Vec<String> = self.realms.iter().map(|r| r.host.clone()).collect();
         self.state.forget_unlisted(&hosts);
-        self.check(hosts, cx);
-
+        self.check(hosts.clone(), cx);
         self.start_scan(cx);
+        // Last, as slow websites would hold up the others on a computer with few cores.
+        for host in hosts {
+            self.load_icon(host, cx);
+        }
     }
 
     /// The addresses to scan, as text.
@@ -149,8 +143,7 @@ impl Picker {
             for part in targets.chunks(1024) {
                 let (part, flag) = (part.to_vec(), cancel.clone());
                 let found = cx
-                    .background_executor()
-                    .spawn(async move { realm::scan_lan(part, &flag) })
+                    .background_spawn(async move { realm::scan_lan(part, &flag) })
                     .await;
                 // Fails only if the window is already gone.
                 let more = this.update(cx, |this, cx| {
@@ -176,14 +169,12 @@ impl Picker {
     }
 
     fn add_found(&mut self, found: Vec<Realm>) {
+        if found.is_empty() {
+            return;
+        }
         self.lan_found += found.len();
-        // Keep the "add realm" row selected if it was.
-        let on_add = self.selected == self.realms.len();
         for realm in found {
             self.discovered(realm);
-        }
-        if on_add {
-            self.selected = self.realms.len();
         }
         self.save_state();
     }
@@ -198,69 +189,100 @@ impl Picker {
         if self.realms.iter().any(|r| r.host == realm.host) {
             return;
         }
-        let file = self.dir.join(CONFIG);
-        if let Err(e) = store::save_realm(&file, None, &realm.name, &realm.host, "", true) {
+        if let Err(e) = store::save_realm(&self.dir, None, &realm.name, &realm.host, "", true) {
             self.message = e;
         }
         // The selection follows its realm, not its position.
         let selected = self.realms.get(self.selected).map(|r| r.host.clone());
         self.realms.push(realm);
+        self.sort_and_select(selected.as_deref());
+    }
+
+    /// Sorts the realms and selects the one at `host`; without one, the "add realm" row.
+    fn sort_and_select(&mut self, host: Option<&str>) {
         realm::sort(&mut self.realms);
-        if let Some(host) = selected {
-            self.selected = self.realms.iter().position(|r| r.host == host).unwrap_or(0);
+        self.selected = host
+            .and_then(|host| self.realms.iter().position(|r| r.host == host))
+            .unwrap_or(self.realms.len());
+    }
+
+    /// Takes a realm off the list. The selection stays on its realm, or moves to the next
+    /// one if that is the realm removed.
+    fn unlist(&mut self, host: &str) -> Option<Realm> {
+        let mut removed = None;
+        // The file can list a host twice, and both entries are removed from it.
+        while let Some(i) = self.realms.iter().position(|r| r.is_at(host)) {
+            removed = Some(self.realms.remove(i));
+            if i < self.selected {
+                self.selected -= 1;
+            }
         }
+        removed
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.screen = Screen::List;
+        cx.notify();
     }
 
     /// Updates the online indicators, and removes realms that have been gone too long.
     fn check(&self, hosts: Vec<String>, cx: &mut Context<Self>) {
-        let checks = cx
-            .background_executor()
-            .spawn(async move { realm::check(hosts) });
+        let mut checks = realm::check(hosts);
         cx.spawn(async move |this, cx| {
-            let results = checks.await;
+            let mut results = Vec::new();
+            loop {
+                let next = cx.background_spawn(async move { (checks.recv(), checks) });
+                let (result, rest) = next.await;
+                checks = rest;
+                // Every check has answered.
+                let Ok((host, online)) = result else { break };
+                results.push((host.clone(), online));
+                let shown = this.update(cx, |this, cx| {
+                    this.online.insert(host, online);
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
             let _ = this.update(cx, |this, cx| {
-                this.apply_checks(results);
+                this.remove_expired(&results);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn apply_checks(&mut self, results: Vec<(String, bool)>) {
+    /// Needs the results of a whole check, to tell a dead realm from a dead connection.
+    fn remove_expired(&mut self, results: &[(String, bool)]) {
         // A single re-check after an edit says nothing about this computer's connection,
         // so it can start a realm's week but not end it.
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let expired = self.state.expired(&results, now);
-        self.online.extend(results);
+        let expired = self.state.expired(results, now);
         let mut removed = Vec::new();
         for host in expired {
-            match store::remove_realm(&self.dir.join(CONFIG), &host) {
-                Ok(()) => {
-                    if let Some(i) = self.realms.iter().position(|r| r.host == host) {
-                        removed.push(self.realms.remove(i).name);
-                    }
-                }
+            match store::remove_realm(&self.dir, &host) {
+                Ok(()) => removed.extend(self.unlist(&host).map(|r| r.name)),
                 Err(e) => self.message = e,
             }
         }
         if !removed.is_empty() {
-            self.selected = self.selected.min(self.realms.len());
             self.message = format!("Removed after 7 days offline: {}", removed.join(", "));
         }
         self.save_state();
     }
 
     fn save_state(&mut self) {
-        if let Err(e) = self.state.save(&self.dir.join(STATE)) {
+        if let Err(e) = self.state.save(&self.dir) {
             self.message = format!("Cannot save .hearthstoned/state.toml: {e}");
         }
     }
 
     fn load_icon(&self, host: String, cx: &mut Context<Self>) {
-        let cache = self.dir.join(".hearthstoned");
-        let fetch = cx.background_executor().spawn({
+        let cache = self.dir.join(store::FOLDER);
+        let fetch = cx.background_spawn({
             let host = host.clone();
             async move { icon::fetch(&host, &cache) }
         });
@@ -280,7 +302,7 @@ impl Picker {
         let Some(realm) = self.realms.get(index) else {
             return;
         };
-        let result = if self.dir.join("Wow.exe").is_file() {
+        let result = if realm::has_game(&self.dir) {
             realm::write_realmlist(&self.dir, &realm.host).map_err(|e| e.to_string())
         } else {
             Err("Wow.exe not found. Put this program in the game folder.".into())
@@ -295,14 +317,11 @@ impl Picker {
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.state.scan.is_none() {
-            return self.consent_key(event, cx);
-        }
-        if self.form.is_some() {
-            return self.form_key(event, cx);
-        }
-        if self.settings.is_some() {
-            return self.settings_key(event, cx);
+        match self.screen {
+            Screen::Consent { .. } => return self.consent_key(event, cx),
+            Screen::Form(_) => return self.form_key(event, cx),
+            Screen::Settings(_) => return self.settings_key(event, cx),
+            Screen::List => {}
         }
         match event.keystroke.key.as_str() {
             "up" => self.selected = self.selected.saturating_sub(1),
@@ -411,11 +430,22 @@ fn button(id: &'static str, label: &'static str, focused: bool) -> Stateful<Div>
         .child(label)
 }
 
+/// The button that Enter presses, filled in.
+fn primary_button(id: &'static str, label: &'static str) -> Stateful<Div> {
+    button(id, label, true)
+        .bg(rgb(GLOW))
+        .text_color(rgb(GROUND))
+}
+
 fn title(text: &'static str) -> Div {
     div()
         .text_xl()
         .font_weight(FontWeight::SEMIBOLD)
         .child(text)
+}
+
+fn error_text(text: &str) -> Option<Div> {
+    (!text.is_empty()).then(|| div().text_color(rgb(ERROR)).child(text.to_owned()))
 }
 
 /// The keys that work on a screen, as (key, action).
@@ -532,7 +562,9 @@ fn scan_bar() -> impl IntoElement {
     const SEGMENTS: usize = 24;
     div().flex().gap(px(2.)).h(px(6.)).with_animation(
         "scan",
-        Animation::new(Duration::from_millis(900)).repeat(),
+        Animation::new(Duration::from_millis(900))
+            .repeat()
+            .with_steps(SEGMENTS),
         |bar, t| {
             let head = (t * SEGMENTS as f32) as usize;
             bar.children((0..SEGMENTS).map(|i| {
@@ -550,7 +582,10 @@ impl Picker {
     /// The realm the game is set to now, beside the stone that takes you home.
     fn current_view(&self) -> Div {
         let host = self.current.as_deref();
-        let realm = self.realms.iter().find(|r| is_current(r, host));
+        let realm = self
+            .realms
+            .iter()
+            .find(|r| host.is_some_and(|host| r.is_at(host)));
         // A host that is not in the list stands in for its own name.
         let name = match (realm, host) {
             (Some(realm), _) => realm.name.clone(),
@@ -684,9 +719,7 @@ impl Picker {
     fn actions(&self, cx: &mut Context<Self>) -> Div {
         let scan = match (self.scanning, self.lan_found) {
             (true, _) => "Scanning your network…".into(),
-            (false, _) if matches!(self.state.scan, None | Some(Scan::Off)) => {
-                "Network scan is off".into()
-            }
+            (false, _) if self.state.scan != Some(Scan::On) => "Network scan is off".into(),
             (false, 0) => "No realms found on your network".into(),
             (false, 1) => "1 realm found on your network".into(),
             (false, n) => format!("{n} realms found on your network"),
@@ -695,9 +728,7 @@ impl Picker {
             .flex()
             .flex_col()
             .gap_3()
-            .when(!self.message.is_empty(), |d| {
-                d.child(div().text_color(rgb(ERROR)).child(self.message.clone()))
-            })
+            .children(error_text(&self.message))
             .child(div().text_sm().text_color(rgb(MUTED)).child(scan))
             .when(self.scanning, |d| d.child(scan_bar()))
             .child(
@@ -728,20 +759,20 @@ fn host_label(host: &str) -> Div {
 impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut actions = None;
-        let (content, hints): (_, &[_]) = match (&self.form, &self.settings) {
-            _ if self.state.scan.is_none() => (
-                self.consent_view(cx),
+        let (content, hints): (_, &[_]) = match &self.screen {
+            Screen::Consent { yes } => (
+                self.consent_view(*yes, cx),
                 &[("← →", "Move"), ("Enter", "Choose"), ("Esc", "Quit")],
             ),
-            (Some(form), _) => (
+            Screen::Form(form) => (
                 self.form_view(form, cx),
                 &[("Tab", "Next field"), ("Enter", "Save"), ("Esc", "Cancel")],
             ),
-            (None, Some(settings)) => (
+            Screen::Settings(settings) => (
                 self.settings_view(settings, cx),
                 &[("↑ ↓", "Move"), ("Enter", "Save"), ("Esc", "Cancel")],
             ),
-            (None, None) => {
+            Screen::List => {
                 actions = Some(self.actions(cx));
                 (
                     self.list_view(cx),
@@ -809,7 +840,7 @@ fn main() {
             .and_then(|p| p.parent().map(PathBuf::from))
             .unwrap_or_default();
         #[cfg(target_os = "linux")]
-        launcher::register(&dir);
+        launcher::register();
         cx.open_window(options, |window, cx| {
             let picker = cx.new(|cx| {
                 let mut picker = Picker::new(dir, cx);
@@ -822,4 +853,53 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+/// A new, empty folder for one test.
+#[cfg(test)]
+fn test_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("hearthstoned-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn selection_follows_its_realm(cx: &mut gpui::TestAppContext) {
+        let dir = test_dir("selection");
+        let config = "[[realm]]\nname = \"m\"\nhost = \"m.org\"\n";
+        std::fs::write(dir.join("realms.toml"), config).unwrap();
+        let found = |name: &str, host: &str| {
+            vec![Realm {
+                name: name.into(),
+                host: host.into(),
+                version: None,
+                lan: true,
+            }]
+        };
+
+        let (picker, cx) = cx.add_window_view(|_, cx| Picker::new(dir.clone(), cx));
+        picker.update(cx, |picker, _| {
+            picker.add_found(found("a", "10.0.0.1"));
+            assert_eq!(picker.realms[picker.selected].host, "m.org");
+            // The "add realm" row stays selected too.
+            picker.selected = picker.realms.len();
+            picker.add_found(found("b", "10.0.0.2"));
+            assert_eq!(picker.realms.len(), 3);
+            assert_eq!(picker.selected, 3);
+
+            // Removing a realm above keeps the selection on its realm, whatever the case.
+            picker.selected = 2;
+            picker.unlist("10.0.0.1");
+            assert_eq!(picker.realms[picker.selected].host, "m.org");
+            // Removing the selected one selects what comes next.
+            picker.unlist("M.ORG");
+            assert_eq!((picker.realms.len(), picker.selected), (1, 1));
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

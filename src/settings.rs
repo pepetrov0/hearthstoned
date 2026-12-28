@@ -3,8 +3,11 @@
 use gpui::{Context, Div, KeyDownEvent, Stateful, div, prelude::*, px, rgb};
 
 use crate::form::TextField;
-use crate::realm::{self, Scan};
-use crate::{ERROR, GLOW, GROUND, LINE, MUTED, Picker, SURFACE, button, title};
+use crate::realm;
+use crate::store::Scan;
+use crate::{
+    GLOW, LINE, MUTED, Picker, SURFACE, Screen, button, error_text, primary_button, title,
+};
 
 /// The settings as shown; nothing changes until they are saved.
 pub struct Settings {
@@ -22,7 +25,7 @@ impl Picker {
                 format!("Cannot read your network address: {e}"),
             ),
         };
-        self.settings = Some(Settings {
+        self.screen = Screen::Settings(Settings {
             on: self.state.scan == Some(Scan::On),
             ranges: TextField::new(ranges),
             error,
@@ -31,7 +34,7 @@ impl Picker {
     }
 
     fn save_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(settings) = &mut self.settings else {
+        let Screen::Settings(settings) = &mut self.screen else {
             return;
         };
         let mut scan = Scan::Off;
@@ -49,7 +52,7 @@ impl Picker {
                 ranges.clear();
             }
         }
-        self.settings = None;
+        self.screen = Screen::List;
         if Some(scan) != self.state.scan || ranges != self.state.scan_ranges {
             self.state.scan_ranges = ranges;
             self.set_scan(scan, cx);
@@ -58,7 +61,7 @@ impl Picker {
     }
 
     fn turn_scan(&mut self, on: bool, cx: &mut Context<Self>) {
-        if let Some(settings) = &mut self.settings {
+        if let Screen::Settings(settings) = &mut self.screen {
             settings.on = on;
             cx.notify();
         }
@@ -72,13 +75,20 @@ impl Picker {
     }
 
     fn answer(&mut self, yes: bool, cx: &mut Context<Self>) {
+        self.screen = Screen::List;
         self.set_scan(if yes { Scan::On } else { Scan::Off }, cx);
     }
 
     pub fn consent_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Screen::Consent { yes } = &mut self.screen else {
+            return;
+        };
         match event.keystroke.key.as_str() {
-            "left" | "right" | "up" | "down" | "tab" => self.consent_yes = !self.consent_yes,
-            "enter" => self.answer(self.consent_yes, cx),
+            "left" | "right" | "up" | "down" | "tab" => *yes = !*yes,
+            "enter" => {
+                let yes = *yes;
+                self.answer(yes, cx);
+            }
             // Unanswered, so it asks again next time.
             "escape" => cx.quit(),
             _ => return,
@@ -87,9 +97,9 @@ impl Picker {
         cx.notify();
     }
 
-    pub fn consent_view(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub fn consent_view(&self, highlighted: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let answer = |yes: bool, label: &'static str| {
-            button(label, label, self.consent_yes == yes)
+            button(label, label, highlighted == yes)
                 .on_click(cx.listener(move |this, _, _, cx| this.answer(yes, cx)))
         };
 
@@ -122,7 +132,7 @@ impl Picker {
 
     /// Keys that are not handled here go on to the text input.
     pub fn settings_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let Some(settings) = &mut self.settings else {
+        let Screen::Settings(settings) = &mut self.screen else {
             return;
         };
         match event.keystroke.key.as_str() {
@@ -130,7 +140,7 @@ impl Picker {
             "down" => settings.on = true,
             "tab" => settings.on = !settings.on,
             "enter" => self.save_settings(cx),
-            "escape" => self.settings = None,
+            "escape" => self.screen = Screen::List,
             _ if settings.on && settings.ranges.key(&event.keystroke, cx) => {
                 settings.error.clear();
             }
@@ -204,27 +214,19 @@ impl Picker {
                 "X stands for every number. Separate several with commas: 10.7.1.X, 10.7.2.X. \
                  Two X, as in 10.7.X.X, take about 6 minutes and may trigger security alerts.",
             ))
-            .when(!settings.error.is_empty(), |d| {
-                d.child(div().text_color(rgb(ERROR)).child(settings.error.clone()))
-            })
+            .children(error_text(&settings.error))
             .child(
                 div()
                     .flex()
                     .gap_2()
                     .pt_2()
                     .child(
-                        button("save-settings", "Save changes", true)
-                            .bg(rgb(GLOW))
-                            .text_color(rgb(GROUND))
+                        primary_button("save-settings", "Save changes")
                             .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
                     )
                     .child(
-                        button("cancel-settings", "Cancel", false).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.settings = None;
-                                cx.notify();
-                            },
-                        )),
+                        button("cancel-settings", "Cancel", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     ),
             )
     }
@@ -238,9 +240,7 @@ mod tests {
 
     #[gpui::test]
     fn asks_before_scanning(cx: &mut TestAppContext) {
-        let dir = std::env::temp_dir().join(format!("hearthstoned-consent-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_dir("consent");
 
         let (picker, cx) = cx.add_window_view(|_, cx| {
             let mut picker = Picker::new(dir.clone(), cx);
@@ -249,24 +249,23 @@ mod tests {
         });
         cx.update(|window, cx| window.focus(&picker.read(cx).focus.clone(), cx));
         picker.read_with(cx, |picker, _| {
-            assert!(picker.state.scan.is_none());
+            assert!(matches!(picker.screen, Screen::Consent { yes: false }));
             assert!(!picker.scanning);
         });
 
         // "Don't scan" is highlighted to begin with.
         cx.simulate_keystrokes("enter");
         picker.read_with(cx, |picker, _| assert!(!picker.scanning));
-        let state = crate::store::State::load(&dir.join(crate::STATE));
+        let state = crate::store::State::load(&dir);
         assert_eq!(state.scan, Some(Scan::Off));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[gpui::test]
     fn turns_the_scan_off(cx: &mut TestAppContext) {
-        let dir =
-            std::env::temp_dir().join(format!("hearthstoned-settings-{}", std::process::id()));
+        let dir = crate::test_dir("settings");
         std::fs::create_dir_all(dir.join(".hearthstoned")).unwrap();
-        std::fs::write(dir.join(crate::STATE), "scan = \"local\"").unwrap();
+        std::fs::write(dir.join(crate::store::STATE), "scan = \"local\"").unwrap();
 
         let (picker, cx) = cx.add_window_view(|_, cx| Picker::new(dir.clone(), cx));
         cx.update(|window, cx| window.focus(&picker.read(cx).focus.clone(), cx));
@@ -278,7 +277,9 @@ mod tests {
         cx.simulate_input(", 8.8.8.X");
         cx.simulate_keystrokes("enter");
         picker.read_with(cx, |picker, _| {
-            let settings = picker.settings.as_ref().unwrap();
+            let Screen::Settings(settings) = &picker.screen else {
+                panic!("the settings closed");
+            };
             assert!(settings.ranges.value.ends_with(", 8.8.8.X"));
             assert!(settings.error.contains("8.8.8.X"));
             assert!(picker.state.scan_ranges.is_empty());
@@ -286,10 +287,10 @@ mod tests {
         cx.simulate_keystrokes("up enter");
 
         picker.read_with(cx, |picker, _| {
-            assert!(picker.settings.is_none());
+            assert!(matches!(picker.screen, Screen::List));
             assert!(!picker.scanning);
         });
-        let state = crate::store::State::load(&dir.join(crate::STATE));
+        let state = crate::store::State::load(&dir);
         assert_eq!(state.scan, Some(Scan::Off));
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -9,6 +9,11 @@ use gpui::{Image, ImageFormat};
 use ureq::ResponseExt;
 use url::Url;
 
+use crate::store;
+
+/// How long a website without a usable icon is left alone.
+const RETRY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 /// The icon from `cache`, else from the website, which is then cached. Delete the folder
 /// to refresh. `None` if there is no icon we can read.
 pub fn fetch(host: &str, cache: &Path) -> Option<Image> {
@@ -17,28 +22,48 @@ pub fn fetch(host: &str, cache: &Path) -> Option<Image> {
     if let Some(image) = fs::read(&file).ok().and_then(decode) {
         return Some(image);
     }
+    if known_missing(&file) {
+        return None;
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(5)))
         .build()
         .into();
-    let (page_url, page) = download(&agent, &format!("https://{site}/"))?;
-    let base = Url::parse(&page_url).ok()?;
-    candidates(&String::from_utf8_lossy(&page), &base)
-        .iter()
-        .find_map(|url| decode(download(&agent, url.as_str())?.1))
-        .inspect(|image| store(&file, &image.bytes))
+    // On an error the website may be down, or this computer offline: try again next time.
+    let image = find_icon(&agent, &format!("https://{site}/")).ok()?;
+    // Failing to cache only means downloading again next time.
+    let _ = store::replace(&file, image.as_ref().map_or(&[][..], |image| &image.bytes));
+    image
 }
 
-/// Failing to cache only means downloading again next time, so errors are ignored.
-fn store(file: &Path, bytes: &[u8]) {
-    // Renamed into place so that an interrupted write never leaves half an icon.
-    let partial = file.with_added_extension("partial");
-    if let Some(dir) = file.parent()
-        && fs::create_dir_all(dir).is_ok()
-        && fs::write(&partial, bytes).is_ok()
-    {
-        let _ = fs::rename(partial, file);
+/// The best icon of a website; `None` only if it surely has none we can read.
+fn find_icon(agent: &ureq::Agent, website: &str) -> Result<Option<Image>, ureq::Error> {
+    let Some((page_url, page)) = download(agent, website)? else {
+        return Ok(None);
+    };
+    let Ok(base) = Url::parse(&page_url) else {
+        return Ok(None);
+    };
+    let mut failed = None;
+    for url in candidates(&String::from_utf8_lossy(&page), &base) {
+        match download(agent, url.as_str()) {
+            Ok(file) => {
+                if let Some(image) = file.and_then(|(_, bytes)| decode(bytes)) {
+                    return Ok(Some(image));
+                }
+            }
+            Err(e) => failed = Some(e),
+        }
     }
+    failed.map_or(Ok(None), Err)
+}
+
+/// An empty file in the cache marks a website that had no usable icon.
+fn known_missing(file: &Path) -> bool {
+    fs::metadata(file).is_ok_and(|meta| {
+        let age = meta.modified().ok().and_then(|time| time.elapsed().ok());
+        meta.len() == 0 && age.is_some_and(|age| age < RETRY)
+    })
 }
 
 /// The website behind a realm host: login servers such as `logon.x.com` serve no pages,
@@ -56,17 +81,19 @@ fn site(host: &str) -> Option<&str> {
     }
 }
 
-/// Returns the final URL after redirects, and at most 1 MiB of body.
-fn download(agent: &ureq::Agent, url: &str) -> Option<(String, Vec<u8>)> {
-    let mut response = agent.get(url).call().ok()?;
-    let final_url = response.get_uri().to_string();
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(1 << 20)
-        .read_to_vec()
-        .ok()?;
-    Some((final_url, body))
+/// Returns the final URL after redirects, and the body. `None` if the website refuses, or
+/// sends more than 1 MiB.
+fn download(agent: &ureq::Agent, url: &str) -> Result<Option<(String, Vec<u8>)>, ureq::Error> {
+    let fetched = agent.get(url).call().and_then(|mut response| {
+        let final_url = response.get_uri().to_string();
+        let body = response.body_mut().with_config().limit(1 << 20);
+        Ok((final_url, body.read_to_vec()?))
+    });
+    match fetched {
+        Ok(fetched) => Ok(Some(fetched)),
+        Err(ureq::Error::StatusCode(400..500) | ureq::Error::BodyExceedsLimit(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Icon URLs of a page, best first, ending with the conventional `/favicon.ico`.
@@ -177,11 +204,52 @@ mod tests {
     }
 
     #[test]
+    fn tells_no_icon_from_a_lost_connection() {
+        use std::io::{Read, Write};
+
+        // Serves a page, then answers the request for its icon with `icon`.
+        let find = |icon: &'static str| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", server.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for mut stream in server.incoming().flatten() {
+                    let mut request = [0; 4096];
+                    let n = stream.read(&mut request).unwrap_or(0);
+                    let answer = if request[..n].starts_with(b"GET / ") {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+                    } else {
+                        icon
+                    };
+                    let _ = stream.write_all(answer.as_bytes());
+                }
+            });
+            find_icon(&ureq::Agent::new_with_defaults(), &url)
+        };
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nGIF89a";
+        assert!(find(ok).unwrap().is_some());
+        let missing = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        assert!(find(missing).unwrap().is_none());
+        assert!(find("").is_err(), "dropped before the answer");
+        assert!(find(&ok[..ok.len() - 3]).is_err(), "dropped halfway");
+    }
+
+    #[test]
     fn reads_the_cache() {
-        let dir = std::env::temp_dir().join(format!("hearthstoned-icons-{}", std::process::id()));
+        let dir = crate::test_dir("icons");
         // A host that does not exist, so only the cache can answer.
-        store(&dir.join("x.invalid"), b"GIF89a");
+        store::replace(&dir.join("x.invalid"), b"GIF89a").unwrap();
         assert!(fetch("logon.x.invalid", &dir).is_some());
+        assert!(!known_missing(&dir.join("x.invalid")));
+
+        // A website without an icon is tried again after a week.
+        let missing = dir.join("y.invalid");
+        assert!(!known_missing(&missing));
+        store::replace(&missing, "").unwrap();
+        assert!(known_missing(&missing));
+        let file = fs::File::options().write(true).open(&missing).unwrap();
+        file.set_modified(std::time::SystemTime::now() - RETRY)
+            .unwrap();
+        assert!(!known_missing(&missing));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

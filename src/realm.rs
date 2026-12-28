@@ -3,10 +3,13 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 use std::{fs, io, thread};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+
+use crate::store;
 
 /// Port of the WoW login server.
 const AUTH_PORT: u16 = 3724;
@@ -32,12 +35,19 @@ struct Config {
 
 /// Parses the configuration. Returns the usable realms and the names of the invalid ones.
 pub fn parse(text: &str) -> Result<(Vec<Realm>, Vec<String>), toml::de::Error> {
-    let config: Config = toml::from_str(text.trim_start_matches('\u{feff}'))?;
+    let config: Config = toml::from_str(text)?;
     let (realms, bad): (Vec<_>, Vec<_>) = config
         .realms
         .into_iter()
         .partition(|r| !r.name.is_empty() && valid_host(&r.host));
     Ok((realms, bad.into_iter().map(|r| r.name).collect()))
+}
+
+impl Realm {
+    /// Host names ignore case.
+    pub fn is_at(&self, host: &str) -> bool {
+        self.host.eq_ignore_ascii_case(host)
+    }
 }
 
 /// By name, ignoring case; the host settles equal names.
@@ -55,33 +65,31 @@ pub fn valid_host(host: &str) -> bool {
 
 /// Whether the login server behind a realmlist address accepts connections.
 pub fn is_online(host: &str) -> bool {
-    let port = host
+    let with_port = host
         .rsplit_once(':')
-        .and_then(|(name, port)| Some((name, port.parse().ok()?)));
-    let addrs = match (host.parse::<IpAddr>(), port) {
-        (Ok(ip), _) => Ok(vec![SocketAddr::from((ip, AUTH_PORT))]),
-        (_, Some(with_port)) => with_port.to_socket_addrs().map(Iterator::collect),
-        _ => (host, AUTH_PORT).to_socket_addrs().map(Iterator::collect),
+        .and_then(|(name, port)| Some((name, port.parse::<u16>().ok()?)));
+    let addrs = match with_port {
+        // A bare IPv6 address can look like it ends in a port.
+        Some(with_port) if host.parse::<IpAddr>().is_err() => with_port.to_socket_addrs(),
+        _ => (host, AUTH_PORT).to_socket_addrs(),
     };
-    addrs.is_ok_and(|addrs| {
-        addrs
-            .iter()
-            .any(|a| TcpStream::connect_timeout(a, Duration::from_secs(3)).is_ok())
+    addrs.is_ok_and(|mut addrs| {
+        addrs.any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok())
     })
 }
 
-/// Checks all hosts at once.
-pub fn check(hosts: Vec<String>) -> Vec<(String, bool)> {
-    let probes: Vec<_> = hosts
-        .into_iter()
-        .map(|host| {
-            thread::spawn(move || {
-                let online = is_online(&host);
-                (host, online)
-            })
-        })
-        .collect();
-    probes.into_iter().filter_map(|p| p.join().ok()).collect()
+/// Checks all hosts at once, and sends each result as soon as it is known.
+pub fn check(hosts: Vec<String>) -> Receiver<(String, bool)> {
+    let (sender, results) = mpsc::channel();
+    for host in hosts {
+        let sender = sender.clone();
+        thread::spawn(move || {
+            let online = is_online(&host);
+            // Fails only if the window is already gone.
+            let _ = sender.send((host, online));
+        });
+    }
+    results
 }
 
 /// The host's name as the router knows it, if reverse DNS has one.
@@ -98,16 +106,6 @@ fn short_name(found: Option<String>) -> String {
         }
         _ => "LAN realm".into(),
     }
-}
-
-/// Whether to look for servers.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Scan {
-    Off,
-    // The names in state files from before the addresses could be chosen.
-    #[serde(alias = "local", alias = "wide")]
-    On,
 }
 
 // Higher overflows the Linux neighbour table on a /16, and servers get missed.
@@ -210,20 +208,42 @@ pub fn scan_lan(targets: Vec<Ipv4Addr>, cancel: &AtomicBool) -> Vec<Realm> {
     })
 }
 
+/// The entries of `dir` with this name in any case, as the game's files are spelled in
+/// different ways. More than one only on Linux.
+fn named(dir: &Path, name: &str) -> io::Result<Vec<PathBuf>> {
+    match fs::read_dir(dir) {
+        Ok(entries) => Ok(entries
+            .flatten()
+            .filter(|e| e.file_name().eq_ignore_ascii_case(name))
+            .map(|e| e.path())
+            .collect()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `dir` holds the game.
+pub fn has_game(dir: &Path) -> bool {
+    named(dir, "Wow.exe").is_ok_and(|found| found.iter().any(|p| p.is_file()))
+}
+
 /// The client's realmlist files. TBC and WotLK keep one per locale, vanilla keeps it
 /// beside Wow.exe.
 fn realmlist_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut files: Vec<PathBuf> = match fs::read_dir(dir.join("Data")) {
-        Ok(entries) => entries
-            .flatten()
-            .map(|e| e.path().join("realmlist.wtf"))
-            .filter(|p| p.is_file())
-            .collect(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e),
-    };
+    const NAME: &str = "realmlist.wtf";
+    let mut files = Vec::new();
+    for data in named(dir, "Data")? {
+        for locale in fs::read_dir(data)?.flatten() {
+            // Most entries are the game's archives, not folders.
+            files.extend(named(&locale.path(), NAME).unwrap_or_default());
+        }
+    }
+    files.retain(|p| p.is_file());
     if files.is_empty() {
-        files.push(dir.join("realmlist.wtf"));
+        files = named(dir, NAME)?;
+    }
+    if files.is_empty() {
+        files.push(dir.join(NAME));
     }
     Ok(files)
 }
@@ -247,11 +267,7 @@ pub fn read_realmlist(dir: &Path) -> Option<String> {
 /// Points the client in `dir` at `host`.
 pub fn write_realmlist(dir: &Path, host: &str) -> io::Result<()> {
     for file in realmlist_files(dir)? {
-        let old = match fs::read_to_string(&file) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e),
-        };
+        let old = store::read_or_empty(&file)?;
         let mut new = format!("set realmlist {host}\r\n");
         // Keep other settings, such as `set patchlist`.
         for line in old.lines() {
@@ -288,6 +304,7 @@ mod tests {
         assert_eq!(realms[0].host, "x.org:3724");
         assert_eq!(bad, ["injection"]);
         assert!(parse("[[realm]]\nname = \"no host\"").is_err());
+        assert!(parse("\u{feff}realm = []").is_ok(), "Notepad adds a BOM");
     }
 
     #[test]
@@ -343,10 +360,20 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_game_in_any_case() {
+        let dir = crate::test_dir("game");
+        assert!(!has_game(&dir));
+        fs::create_dir(dir.join("wow.exe")).unwrap();
+        assert!(!has_game(&dir), "a folder is not the game");
+        fs::remove_dir(dir.join("wow.exe")).unwrap();
+        fs::write(dir.join("WoW.exe"), "").unwrap();
+        assert!(has_game(&dir));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn writes_realmlist() {
-        let dir = std::env::temp_dir().join(format!("hearthstoned-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_dir("realmlist");
 
         assert_eq!(read_realmlist(&dir), None);
         write_realmlist(&dir, "one").unwrap();
@@ -366,7 +393,19 @@ mod tests {
             fs::read_to_string(&file).unwrap(),
             "set realmlist two\r\nset patchlist p\r\n"
         );
-
         fs::remove_dir_all(&dir).unwrap();
+
+        // An existing file is used whatever its case, and gets no second one beside it.
+        for (folder, name) in [("data/enUS", "RealmList.wtf"), (".", "REALMLIST.WTF")] {
+            let dir = crate::test_dir("realmlist-case");
+            let folder = dir.join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(name), "set realmlist old").unwrap();
+            assert_eq!(read_realmlist(&dir).as_deref(), Some("old"));
+            write_realmlist(&dir, "new").unwrap();
+            assert_eq!(read_realmlist(&dir).as_deref(), Some("new"));
+            assert_eq!(realmlist_files(&dir).unwrap(), [folder.join(name)]);
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

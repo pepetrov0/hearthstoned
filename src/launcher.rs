@@ -3,24 +3,24 @@
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
+use crate::realm;
+
 const ICON: &str = include_str!("../assets/logo.svg");
 
-/// Registers the app if `dir` is a game folder, so a build run elsewhere leaves no entry.
-pub fn register(dir: &Path) {
+/// Registers the app if it is in a game folder, so a build run elsewhere leaves no entry.
+pub fn register() {
     let data = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| env::home_dir().map(|home| home.join(".local/share")));
     if let (Some(data), Ok(exe)) = (data, env::current_exe()) {
         // Without the entry only the icon is missing, so failing is not worth a message.
-        let _ = write(dir, &exe, &data);
+        let _ = write(&exe, &data);
     }
 }
 
-fn write(dir: &Path, exe: &Path, data: &Path) -> io::Result<()> {
-    let has_game = fs::read_dir(dir)?
-        .flatten()
-        .any(|e| e.file_name().eq_ignore_ascii_case("Wow.exe"));
+fn write(exe: &Path, data: &Path) -> io::Result<()> {
+    let has_game = exe.parent().is_some_and(realm::has_game);
     // Characters that would need escaping in the Exec line.
     let Some(exe) = exe
         .to_str()
@@ -57,21 +57,19 @@ mod tests {
 
     #[test]
     fn registers_only_from_a_game_folder() {
-        let dir = env::temp_dir().join(format!("hearthstoned-launcher-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_dir("launcher");
         let exe = dir.join("hearthstoned");
         let data = dir.join("data");
         let entry = data.join("applications/hearthstoned.desktop");
 
-        write(&dir, &exe, &data).unwrap();
+        write(&exe, &data).unwrap();
         assert!(!entry.exists());
 
         fs::write(dir.join("WoW.exe"), "").unwrap();
-        write(&dir, &dir.join("a$b"), &data).unwrap();
+        write(&dir.join("a$b"), &data).unwrap();
         assert!(!entry.exists());
 
-        write(&dir, &exe, &data).unwrap();
+        write(&exe, &data).unwrap();
         let text = fs::read_to_string(&entry).unwrap();
         assert!(text.contains(&format!("Exec=\"{}\"\n", exe.display())));
         fs::remove_dir_all(&dir).unwrap();
