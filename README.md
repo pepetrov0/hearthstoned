@@ -24,12 +24,11 @@ Hearthstoned saves you from editing `realmlist.wtf` by hand. Pick a realm from t
 - **Online status**: shows which realms accept connections
 - **Realm management**: add, edit and remove realms in the app, or edit `realms.toml` yourself
 - **Realm icons**: uses the favicon of the server's website when there is one
-- **Self-cleaning list**: removes realms that stay offline for more than 7 days
 
 ## Installation
 
 1. Download the file for your system from the releases page:
-   - Windows: `hearthstoned.exe`
+   - Windows: `hearthstoned-windows-x86_64.zip`, then extract it
    - Linux: `hearthstoned-linux-x86_64.tar.gz`, then extract it
 2. Put the program in your game folder, next to `Wow.exe`.
 3. Run it.
@@ -83,9 +82,6 @@ lan = true # optional, shows the LAN icon
 The `host` is an IP address or hostname, with an optional port. The status check uses port `3724` if you leave it out.
 
 The `.hearthstoned` folder holds cached icons and the app's notes, such as which realms you removed so that the LAN scan does not add them again. Delete a cached icon to download it again. An empty file there marks a website without a usable icon, which is tried again after 7 days.
-
-> [!NOTE]
-> A realm offline for more than 7 days is deleted from `realms.toml` at the next check, as long as at least one other realm is reachable.
 
 ## Network activity
 

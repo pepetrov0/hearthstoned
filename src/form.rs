@@ -140,7 +140,6 @@ impl Picker {
             Ok(()) => {
                 self.screen = Screen::List;
                 self.unlist(&host);
-                self.state.seen(&host);
                 self.state.hidden.insert(host);
                 self.save_state();
             }
@@ -163,9 +162,6 @@ impl Picker {
                 self.load_icon(realm.host.clone(), cx);
                 self.check(vec![realm.host.clone()], cx);
                 self.state.hidden.remove(&realm.host);
-                if old.as_deref() != Some(realm.host.as_str()) {
-                    self.state.seen(&realm.host);
-                }
                 self.save_state();
                 let replaced = old.as_deref().unwrap_or(&realm.host);
                 let host = realm.host.clone();

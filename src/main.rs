@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, App, Bounds, Context, Decorations, Div, FocusHandle, FontWeight,
@@ -102,7 +102,6 @@ impl Picker {
     /// downloading icons.
     fn start(&mut self, cx: &mut Context<Self>) {
         let hosts: Vec<String> = self.realms.iter().map(|r| r.host.clone()).collect();
-        self.state.forget_unlisted(&hosts);
         self.check(hosts.clone(), cx);
         self.start_scan(cx);
         // Last, as slow websites would hold up the others on a computer with few cores.
@@ -169,24 +168,22 @@ impl Picker {
     }
 
     fn add_found(&mut self, found: Vec<Realm>) {
-        if found.is_empty() {
-            return;
-        }
         self.lan_found += found.len();
         for realm in found {
             self.discovered(realm);
         }
-        self.save_state();
     }
 
     /// Saves a realm the scan found, unless the user removed it earlier.
     fn discovered(&mut self, realm: Realm) {
-        if self.state.hidden.contains(&realm.host) {
+        // The user may have written the port that the scan leaves out.
+        let with_port = format!("{}:{}", realm.host, realm::AUTH_PORT);
+        let same = |host: &String| *host == realm.host || *host == with_port;
+        if self.state.hidden.iter().any(same) {
             return;
         }
-        self.state.seen(&realm.host);
         self.online.insert(realm.host.clone(), true);
-        if self.realms.iter().any(|r| r.host == realm.host) {
+        if self.realms.iter().any(|r| same(&r.host)) {
             return;
         }
         if let Err(e) = store::save_realm(&self.dir, None, &realm.name, &realm.host, "", true) {
@@ -208,16 +205,14 @@ impl Picker {
 
     /// Takes a realm off the list. The selection stays on its realm, or moves to the next
     /// one if that is the realm removed.
-    fn unlist(&mut self, host: &str) -> Option<Realm> {
-        let mut removed = None;
+    fn unlist(&mut self, host: &str) {
         // The file can list a host twice, and both entries are removed from it.
         while let Some(i) = self.realms.iter().position(|r| r.is_at(host)) {
-            removed = Some(self.realms.remove(i));
+            self.realms.remove(i);
             if i < self.selected {
                 self.selected -= 1;
             }
         }
-        removed
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -225,18 +220,16 @@ impl Picker {
         cx.notify();
     }
 
-    /// Updates the online indicators, and removes realms that have been gone too long.
+    /// Updates the online indicators.
     fn check(&self, hosts: Vec<String>, cx: &mut Context<Self>) {
         let mut checks = realm::check(hosts);
         cx.spawn(async move |this, cx| {
-            let mut results = Vec::new();
             loop {
                 let next = cx.background_spawn(async move { (checks.recv(), checks) });
                 let (result, rest) = next.await;
                 checks = rest;
                 // Every check has answered.
                 let Ok((host, online)) = result else { break };
-                results.push((host.clone(), online));
                 let shown = this.update(cx, |this, cx| {
                     this.online.insert(host, online);
                     cx.notify();
@@ -245,33 +238,8 @@ impl Picker {
                     return;
                 }
             }
-            let _ = this.update(cx, |this, cx| {
-                this.remove_expired(&results);
-                cx.notify();
-            });
         })
         .detach();
-    }
-
-    /// Needs the results of a whole check, to tell a dead realm from a dead connection.
-    fn remove_expired(&mut self, results: &[(String, bool)]) {
-        // A single re-check after an edit says nothing about this computer's connection,
-        // so it can start a realm's week but not end it.
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let expired = self.state.expired(results, now);
-        let mut removed = Vec::new();
-        for host in expired {
-            match store::remove_realm(&self.dir, &host) {
-                Ok(()) => removed.extend(self.unlist(&host).map(|r| r.name)),
-                Err(e) => self.message = e,
-            }
-        }
-        if !removed.is_empty() {
-            self.message = format!("Removed after 7 days offline: {}", removed.join(", "));
-        }
-        self.save_state();
     }
 
     fn save_state(&mut self) {
@@ -899,6 +867,13 @@ mod tests {
             // Removing the selected one selects what comes next.
             picker.unlist("M.ORG");
             assert_eq!((picker.realms.len(), picker.selected), (1, 1));
+
+            // The scan knows a realm that is listed or hidden with the default port.
+            picker.realms[0].host = "10.0.0.2:3724".into();
+            picker.state.hidden.insert("10.0.0.3:3724".into());
+            picker.add_found(found("b", "10.0.0.2"));
+            picker.add_found(found("c", "10.0.0.3"));
+            assert_eq!(picker.realms.len(), 1);
         });
         std::fs::remove_dir_all(&dir).unwrap();
     }

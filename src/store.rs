@@ -1,6 +1,6 @@
 //! What the app remembers: the realms in `realms.toml`, and its own notes about them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::{fs, io};
 
@@ -13,9 +13,6 @@ const CONFIG: &str = "realms.toml";
 /// Holds the state and the downloaded icons.
 pub const FOLDER: &str = ".hearthstoned";
 pub const STATE: &str = ".hearthstoned/state.toml";
-
-/// How long a realm may be unreachable before it is removed, in seconds.
-const EXPIRY: u64 = 7 * 24 * 60 * 60;
 
 /// Whether to look for servers.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -36,8 +33,6 @@ pub struct State {
     pub scan_ranges: String,
     /// Removed by the user, so the scan must not add them again.
     pub hidden: BTreeSet<String>,
-    /// When each unreachable host first failed to answer, in Unix time.
-    offline_since: BTreeMap<String, u64>,
 }
 
 impl State {
@@ -55,34 +50,6 @@ impl State {
             toml::to_string(self).map_err(io::Error::other)?,
         )
     }
-
-    pub fn seen(&mut self, host: &str) {
-        self.offline_since.remove(host);
-    }
-
-    /// Drops notes on realms that were deleted by hand, so a re-added one starts afresh.
-    pub fn forget_unlisted(&mut self, hosts: &[String]) {
-        self.offline_since.retain(|host, _| hosts.contains(host));
-    }
-
-    /// Records the results of a check and returns the hosts to remove.
-    pub fn expired(&mut self, results: &[(String, bool)], now: u64) -> Vec<String> {
-        // If nothing answers, the problem is most likely this computer's connection.
-        let connected = results.iter().any(|(_, online)| *online);
-        let mut expired = Vec::new();
-        for (host, online) in results {
-            if *online {
-                self.seen(host);
-                continue;
-            }
-            let since = *self.offline_since.entry(host.clone()).or_insert(now);
-            if connected && now.saturating_sub(since) > EXPIRY {
-                self.offline_since.remove(host);
-                expired.push(host.clone());
-            }
-        }
-        expired
-    }
 }
 
 /// Writes through a temporary file, so that a failure never leaves half a file.
@@ -96,7 +63,7 @@ pub fn replace(file: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
 }
 
 /// The text of a file, empty if there is no such file yet.
-pub fn read_or_empty(file: &Path) -> io::Result<String> {
+fn read_or_empty(file: &Path) -> io::Result<String> {
     match fs::read_to_string(file) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         result => result,
@@ -223,10 +190,18 @@ pub fn remove_realm(dir: &Path, host: &str) -> Result<(), String> {
             .filter(|t| is_host(t, host))
             .and_then(|t| t.decor().prefix()?.as_str().map(str::to_owned));
         realms.retain(|t| !is_host(t, host));
-        if let Some(header) = header {
+        // It goes above whatever comment is already there.
+        if let Some(mut header) = header {
             match realms.get_mut(0) {
-                Some(next) => next.decor_mut().set_prefix(header),
-                None => document.set_trailing(header),
+                Some(next) => {
+                    let decor = next.decor_mut();
+                    header.push_str(decor.prefix().and_then(|p| p.as_str()).unwrap_or_default());
+                    decor.set_prefix(header);
+                }
+                None => {
+                    header.push_str(document.trailing().as_str().unwrap_or_default());
+                    document.set_trailing(header);
+                }
             }
         }
         Ok(())
@@ -272,11 +247,16 @@ mod tests {
         assert!(read().contains("version = \"1.12\""));
         assert_eq!(names(), ["My \"own\" \\ realm", "B"]);
 
+        let noted = read().replace("\"\n\n[[realm]]", "\"\n\n# note\n[[realm]]") + "# end\n";
+        fs::write(&file, noted).unwrap();
         remove_realm(&dir, "a.org").unwrap();
         assert!(read().starts_with("# header\n"));
+        assert!(read().contains("# note\n[[realm]]"), "{}", read());
         assert_eq!(names(), ["B"]);
         remove_realm(&dir, "10.0.0.6").unwrap();
-        assert!(read().contains("# header"));
+        for comment in ["# header", "# note", "# end"] {
+            assert!(read().contains(comment), "{}", read());
+        }
         assert!(names().is_empty());
 
         fs::write(&file, "broken [").unwrap();
@@ -289,25 +269,11 @@ mod tests {
     #[test]
     fn reads_older_state() {
         for (old, scan) in [("off", Scan::Off), ("local", Scan::On), ("wide", Scan::On)] {
-            let text = format!("scan = \"{old}\"\nhidden = [\"a.org\"]");
+            let text =
+                format!("scan = \"{old}\"\nhidden = [\"a.org\"]\n[offline_since]\n\"b.org\" = 1");
             let state: State = toml::from_str(&text).unwrap();
             assert_eq!(state.scan, Some(scan));
             assert!(state.hidden.contains("a.org"));
         }
-    }
-
-    #[test]
-    fn expires_after_a_week_offline() {
-        let results = |up: bool| [("up".to_owned(), true), ("x".to_owned(), up)];
-        let mut state = State::default();
-        assert!(state.expired(&results(false), 0).is_empty());
-        assert!(state.expired(&results(false), EXPIRY).is_empty());
-        // Alone, with nothing reachable, it stays.
-        assert!(state.expired(&[("x".into(), false)], EXPIRY + 1).is_empty());
-        assert_eq!(state.expired(&results(false), EXPIRY + 1), ["x"]);
-        // Answering once restarts the week.
-        state.expired(&results(false), 0);
-        state.expired(&results(true), 1);
-        assert!(state.expired(&results(false), EXPIRY + 2).is_empty());
     }
 }
